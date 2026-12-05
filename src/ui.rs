@@ -183,6 +183,7 @@ use crate::pill::{
     WM_APP_PILL_CMD,
 };
 use crate::sync::{self, SyncEvent};
+use crate::updater;
 
 const CLASS_NAME: &str = "DerzanSoundNativeWindow";
 const WINDOW_TITLE: &str = "Derzan Sound";
@@ -220,6 +221,7 @@ const WM_APP_TRAY: u32 = WM_USER + 33;
 const WM_APP_THUMB: u32 = WM_USER + 35;
 const WM_APP_ONLINE: u32 = WM_USER + 36;
 const WM_APP_SYNC: u32 = WM_USER + 37;
+const WM_APP_UPDATE: u32 = WM_USER + 38;
 const ANIM_TIMER_ID: usize = 1;
 const RAM_TIMER_ID: usize = 2;
 const GROUP_MENU_BASE: usize = 2000;
@@ -974,6 +976,8 @@ pub(crate) enum HitAction {
     FeedbackSubmit,
     FeedbackOpenPhotoFolder,
     FeedbackModalNoop,
+    CheckForUpdates,
+    InstallUpdate,
 }
 
 struct DeletingTrackAnim {
@@ -1163,6 +1167,16 @@ pub(crate) struct UiState {
     feedback_thumbs: Vec<Option<ID2D1Bitmap>>,
     feedback_include_sysinfo: bool,
     feedback_status: Option<String>,
+    update_tx: Sender<updater::UpdateEvent>,
+    update_rx: Receiver<updater::UpdateEvent>,
+    update_checking: bool,
+    update_downloading: bool,
+    update_progress: f32,
+    update_downloaded_bytes: u64,
+    update_total_bytes: u64,
+    update_available: Option<updater::UpdateInfo>,
+    update_up_to_date: bool,
+    update_error: Option<String>,
     caret_blink_t: f32,
     last_text_click: Option<(HitAction, Instant)>,
     bg_dim_slider_rect: RectF,
@@ -4832,6 +4846,7 @@ unsafe fn run_window() {
     let (lyrics_res_tx, lyrics_res_rx) = mpsc::channel::<LyricsMsg>();
     let (online_tx, online_rx) = mpsc::channel::<online::OnlineEvent>();
     let (sync_tx, sync_rx) = mpsc::channel::<SyncEvent>();
+    let (update_tx, update_rx) = mpsc::channel::<updater::UpdateEvent>();
     let preview_audio = AudioEngine::spawn(0.75);
 
     let initial_idx = state
@@ -4979,6 +4994,16 @@ unsafe fn run_window() {
         feedback_thumbs: Vec::new(),
         feedback_include_sysinfo: true,
         feedback_status: None,
+        update_tx,
+        update_rx,
+        update_checking: false,
+        update_downloading: false,
+        update_progress: 0.0,
+        update_downloaded_bytes: 0,
+        update_total_bytes: 0,
+        update_available: None,
+        update_up_to_date: false,
+        update_error: None,
         caret_blink_t: 0.0,
         last_text_click: None,
         bg_dim_slider_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
@@ -5253,6 +5278,12 @@ unsafe fn run_window() {
     SetTimer(hwnd, RAM_TIMER_ID, 2000, None);
     ui_ref.sync_window_title();
     ui_ref.apply_window_translucency();
+    updater::spawn_check_update(
+        ui_ref.update_tx.clone(),
+        hwnd as usize,
+        WM_APP_UPDATE,
+        ui_ref.state.language.is_en(),
+    );
     ShowWindow(hwnd, SW_SHOWNORMAL);
     if ui_ref.onboarding.open {
         ui_ref.ensure_anim_timer(true);
@@ -6991,6 +7022,35 @@ unsafe extern "system" fn window_proc(
                     | HitAction::OnboardingPickFolder) => {
                         let _ = ui.handle_onboarding_action(hwnd, act);
                     }
+                    HitAction::CheckForUpdates => {
+                        if !ui.update_checking && !ui.update_downloading {
+                            updater::spawn_check_update(
+                                ui.update_tx.clone(),
+                                ui.hwnd as usize,
+                                WM_APP_UPDATE,
+                                ui.state.language.is_en(),
+                            );
+                        }
+                    }
+                    HitAction::InstallUpdate => {
+                        if !ui.update_downloading {
+                            if let Some(info) = ui.update_available.clone() {
+                                save_state(&ui.state);
+                                ui.update_downloading = true;
+                                ui.update_progress = 0.0;
+                                ui.update_downloaded_bytes = 0;
+                                ui.update_total_bytes = info.asset_size;
+                                ui.update_error = None;
+                                updater::spawn_download_and_apply(
+                                    info,
+                                    ui.update_tx.clone(),
+                                    ui.hwnd as usize,
+                                    WM_APP_UPDATE,
+                                    ui.state.language.is_en(),
+                                );
+                            }
+                        }
+                    }
                 }
             } else if ui.studio_mouse_down(hwnd, mx, my) {
                 ui.ensure_anim_timer(true);
@@ -7912,6 +7972,52 @@ unsafe extern "system" fn window_proc(
                 }
             }
             ui.ensure_anim_timer(true);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_APP_UPDATE => {
+            while let Ok(ev) = ui.update_rx.try_recv() {
+                match ev {
+                    updater::UpdateEvent::Checking => {
+                        ui.update_checking = true;
+                        ui.update_error = None;
+                        ui.update_up_to_date = false;
+                    }
+                    updater::UpdateEvent::UpToDate { .. } => {
+                        ui.update_checking = false;
+                        ui.update_up_to_date = true;
+                        ui.update_available = None;
+                        ui.update_error = None;
+                    }
+                    updater::UpdateEvent::Available(info) => {
+                        ui.update_checking = false;
+                        ui.update_up_to_date = false;
+                        ui.update_available = Some(info);
+                        ui.update_error = None;
+                    }
+                    updater::UpdateEvent::DownloadProgress { downloaded, total } => {
+                        ui.update_downloading = true;
+                        ui.update_downloaded_bytes = downloaded;
+                        ui.update_total_bytes = total;
+                        ui.update_progress = if total > 0 {
+                            (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                    updater::UpdateEvent::ReadyToRestart => {
+                        save_state(&ui.state);
+                        ui.force_quit = true;
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        return 0;
+                    }
+                    updater::UpdateEvent::Error(msg) => {
+                        ui.update_checking = false;
+                        ui.update_downloading = false;
+                        ui.update_error = Some(msg);
+                    }
+                }
+            }
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
@@ -8928,6 +9034,9 @@ unsafe fn paint_ui(ui: &mut UiState) {
         };
         let col = lerp_color(COLOR_MUTED, rgb(9, 9, 11), act_w);
         d2d.draw_text(label, tab_rects[ti], FontKind::Badge, col, HAlign::Center);
+        if ti == 4 && ui.update_available.is_some() {
+            d2d.fill_circle(tab_rects[ti].right - 8.0, tab_rects[ti].top + 6.0, 3.2, rgb(95, 220, 145));
+        }
     }
 
     let btn_new_group = RectF::new(list_outer.right - 98.0, list_outer.top + 10.0, list_outer.right - 12.0, list_outer.top + 38.0);
@@ -11119,7 +11228,7 @@ fn paint_settings_panel(
     let content_h = match ui.settings_room {
         SettingsRoom::Pill => rooms_h + gap + 574.0 + gap + 496.0,
         SettingsRoom::Dot => rooms_h + gap + 494.0 + gap + 496.0,
-        SettingsRoom::Playback => rooms_h + gap + 162.0 + gap + 148.0 + gap + 106.0 + gap + 104.0,
+        SettingsRoom::Playback => rooms_h + gap + 162.0 + gap + 148.0 + gap + 106.0 + gap + 104.0 + gap + 122.0,
         SettingsRoom::Customization => rooms_h + gap + 330.0 + gap + 286.0 + gap + 174.0 + gap + eq_card_h,
     };
 
@@ -11981,6 +12090,139 @@ fn paint_settings_panel(
             );
             if let Some(cb) = b_fb.intersect(list_r) {
                 ui.hit_zones.push((839, cb, HitAction::OpenFeedbackModal));
+            }
+
+            // Карточка 5: Автообновление без переустановки
+            let cup_top = cfb.bottom + gap;
+            let cup = RectF::new(list_r.left + slide_x, cup_top, list_r.right + slide_x, cup_top + 122.0);
+            d2d.draw_card(
+                cup,
+                14.0,
+                ct,
+                cb,
+                rgba(255, 255, 255, 0.12 * room_alpha),
+                if ui.update_available.is_some() {
+                    rgba(95, 220, 145, 0.55 * room_alpha)
+                } else {
+                    with_alpha_helper(COLOR_HIGHLIGHT, room_alpha)
+                },
+            );
+            d2d.draw_text(
+                if is_en { "App Updates" } else { "Обновление приложения" },
+                RectF::new(cup.left + 16.0, cup.top + 11.0, cup.left + 290.0, cup.top + 37.0),
+                FontKind::Bold,
+                with_alpha_helper(COLOR_TEXT, room_alpha),
+                HAlign::Left,
+            );
+            let cur_ver_lbl = format!("v{}", updater::CURRENT_VERSION);
+            d2d.draw_text(
+                &cur_ver_lbl,
+                RectF::new(cup.right - 140.0, cup.top + 13.0, cup.right - 16.0, cup.top + 35.0),
+                FontKind::Mono,
+                with_alpha_helper(COLOR_MUTED, 0.85 * room_alpha),
+                HAlign::Right,
+            );
+            d2d.draw_line((cup.left + 14.0, cup.top + 44.0), (cup.right - 14.0, cup.top + 44.0), rgba(255, 255, 255, 0.08 * room_alpha), 1.0);
+
+            let up_status_txt = if ui.update_downloading {
+                let dl_mb = ui.update_downloaded_bytes as f32 / (1024.0 * 1024.0);
+                let tot_mb = ui.update_total_bytes as f32 / (1024.0 * 1024.0);
+                let pct = (ui.update_progress * 100.0).round() as u32;
+                if ui.update_total_bytes > 0 {
+                    if is_en {
+                        format!("Downloading update: {pct}% ({dl_mb:.1} / {tot_mb:.1} MB) • Library & lyrics are safe")
+                    } else {
+                        format!("Скачиваю обновление: {pct}% ({dl_mb:.1} / {tot_mb:.1} МБ) • Песни и титры не пропадут")
+                    }
+                } else if is_en {
+                    format!("Downloading update: {dl_mb:.1} MB • Library & lyrics are safe")
+                } else {
+                    format!("Скачиваю обновление: {dl_mb:.1} МБ • Песни и титры не пропадут")
+                }
+            } else if let Some(ref err) = ui.update_error {
+                err.clone()
+            } else if let Some(ref info) = ui.update_available {
+                if is_en {
+                    format!("Version v{} is ready! One click — songs, groups, and .lrc lyrics stay untouched", info.version)
+                } else {
+                    format!("Доступна версия v{}! Обновит за секунду — все песни, группы и титры сохранятся", info.version)
+                }
+            } else if ui.update_up_to_date {
+                if is_en {
+                    "You have the latest version • Songs & .lrc lyrics are preserved on update".to_string()
+                } else {
+                    "Установлена последняя версия • Песни и субтитры сохраняются при обновлении".to_string()
+                }
+            } else if ui.update_checking {
+                if is_en { "Checking GitHub Releases…" } else { "Проверяю новые версии на GitHub…" }.to_string()
+            } else if is_en {
+                "Update in place without reinstalling — keeps all tracks, settings & .lrc subtitles".to_string()
+            } else {
+                "Обновление прямо из программы без переустановки — песни, настройки и титры сохраняются".to_string()
+            };
+
+            let up_status_col = if ui.update_error.is_some() {
+                rgba(255, 130, 140, 0.95 * room_alpha)
+            } else if ui.update_available.is_some() || ui.update_downloading {
+                rgba(130, 235, 170, 0.95 * room_alpha)
+            } else {
+                with_alpha_helper(COLOR_MUTED, 0.90 * room_alpha)
+            };
+
+            let text_bottom = if ui.update_downloading { cup.top + 86.0 } else { cup.top + 106.0 };
+            d2d.draw_text(
+                &up_status_txt,
+                RectF::new(cup.left + 16.0, cup.top + 54.0, cup.right - 236.0, text_bottom),
+                FontKind::Small,
+                up_status_col,
+                HAlign::Left,
+            );
+            if ui.update_downloading {
+                let pb = RectF::new(cup.left + 16.0, cup.top + 94.0, cup.right - 236.0, cup.top + 101.0);
+                d2d.fill_round_rect(pb, 3.5, rgba(255, 255, 255, 0.12 * room_alpha));
+                let pw = (pb.width() * ui.update_progress.clamp(0.03, 1.0)).max(6.0);
+                d2d.fill_round_rect(
+                    RectF::new(pb.left, pb.top, pb.left + pw, pb.bottom),
+                    3.5,
+                    rgba(110, 232, 160, 0.95 * room_alpha),
+                );
+            }
+
+            let b_up = RectF::new(cup.right - 224.0, cup.top + 58.0, cup.right - 16.0, cup.top + 90.0);
+            if ui.update_downloading {
+                d2d.draw_button_alpha(
+                    b_up,
+                    9.0,
+                    0.0,
+                    ButtonStyle::Default,
+                    if is_en { "Updating…" } else { "Обновление…" },
+                    FontKind::Badge,
+                    room_alpha,
+                );
+            } else if let Some(ref info) = ui.update_available {
+                let h_up = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 841, b_up.contains(mx, my));
+                let lbl = if is_en {
+                    format!("Update to v{}", info.version)
+                } else {
+                    format!("Обновить до v{}", info.version)
+                };
+                d2d.draw_button_alpha(b_up, 9.0, h_up, ButtonStyle::Accent, &lbl, FontKind::Badge, room_alpha);
+                if let Some(cb) = b_up.intersect(list_r) {
+                    ui.hit_zones.push((841, cb, HitAction::InstallUpdate));
+                }
+            } else {
+                let h_chk = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 840, b_up.contains(mx, my));
+                let lbl = if ui.update_checking {
+                    if is_en { "Checking…" } else { "Проверяю…" }
+                } else if is_en {
+                    "Check for updates"
+                } else {
+                    "Проверить обновления"
+                };
+                d2d.draw_button_alpha(b_up, 9.0, h_chk, ButtonStyle::SoftActive, lbl, FontKind::Badge, room_alpha);
+                if let Some(cb) = b_up.intersect(list_r) {
+                    ui.hit_zones.push((840, cb, HitAction::CheckForUpdates));
+                }
             }
         }
 

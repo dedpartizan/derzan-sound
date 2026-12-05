@@ -11,6 +11,7 @@ mod pill;
 mod studio;
 mod sync;
 mod ui;
+mod updater;
 
 fn main() {
     ui::init_dpi();
