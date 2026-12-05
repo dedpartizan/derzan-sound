@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, Shell_NotifyIconW, BIF_NEWDIALOGSTYLE,
@@ -146,6 +146,18 @@ struct CHOOSECOLORW {
 extern "system" {
     fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
     fn ChooseColorW(lpcc: *mut CHOOSECOLORW) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: HWND,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
 }
 
 use crate::audio::{AudioEngine, BANDS};
@@ -951,6 +963,17 @@ pub(crate) enum HitAction {
     SetEqBrushColor([u8; 3]),
     PickCustomEqBrushColor,
     ResetEqCustomColors,
+    OpenFeedbackModal,
+    CloseFeedbackModal,
+    FeedbackSetKind(u8),
+    FeedbackFocusTitle,
+    FeedbackFocusBody,
+    FeedbackAttachPhoto,
+    FeedbackRemovePhoto(usize),
+    FeedbackToggleSysInfo,
+    FeedbackSubmit,
+    FeedbackOpenPhotoFolder,
+    FeedbackModalNoop,
 }
 
 struct DeletingTrackAnim {
@@ -1126,6 +1149,20 @@ pub(crate) struct UiState {
     online_text_rect: RectF,
     import_cur: TextCursor,
     import_text_rect: RectF,
+    feedback_open: bool,
+    feedback_modal_t: f32,
+    feedback_kind: u8,
+    feedback_title: String,
+    feedback_title_cur: TextCursor,
+    feedback_title_rect: RectF,
+    feedback_body: String,
+    feedback_body_cur: TextCursor,
+    feedback_body_rect: RectF,
+    feedback_focus: u8,
+    feedback_photos: Vec<PathBuf>,
+    feedback_thumbs: Vec<Option<ID2D1Bitmap>>,
+    feedback_include_sysinfo: bool,
+    feedback_status: Option<String>,
     caret_blink_t: f32,
     last_text_click: Option<(HitAction, Instant)>,
     bg_dim_slider_rect: RectF,
@@ -3408,6 +3445,12 @@ impl UiState {
             self.delete_modal_t = (self.delete_modal_t + dt * 7.2).min(1.0);
             delete_modal_moving = true;
         }
+        if self.feedback_open && self.feedback_modal_t < 1.0 {
+            self.feedback_modal_t = (self.feedback_modal_t + dt * 7.2).min(1.0);
+            delete_modal_moving = true;
+        } else if !self.feedback_open && self.feedback_modal_t > 0.0 {
+            self.feedback_modal_t = 0.0;
+        }
         if let Some(ref mut anim) = self.deleting_anim {
             anim.progress += dt / 0.42;
             if anim.progress >= 1.0 {
@@ -3916,6 +3959,7 @@ impl UiState {
             || self.import_url_focused
             || self.app_name_focused
             || self.creating_group
+            || (self.feedback_open && self.feedback_focus != 0)
             || (self.editing_lyric_idx.is_some() && self.right_tab == RightTab::Lyrics);
         if any_text_focused {
             self.caret_blink_t = (self.caret_blink_t + dt) % 1.06;
@@ -4921,6 +4965,20 @@ unsafe fn run_window() {
         online_text_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
         import_cur: TextCursor::default(),
         import_text_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+        feedback_open: false,
+        feedback_modal_t: 0.0,
+        feedback_kind: 0,
+        feedback_title: String::new(),
+        feedback_title_cur: TextCursor::default(),
+        feedback_title_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+        feedback_body: String::new(),
+        feedback_body_cur: TextCursor::default(),
+        feedback_body_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+        feedback_focus: 1,
+        feedback_photos: Vec::new(),
+        feedback_thumbs: Vec::new(),
+        feedback_include_sysinfo: true,
+        feedback_status: None,
         caret_blink_t: 0.0,
         last_text_click: None,
         bg_dim_slider_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
@@ -5612,6 +5670,35 @@ unsafe extern "system" fn window_proc(
                     _ => {
                         ui.delete_confirm_idx = None;
                     }
+                }
+                ui.ensure_anim_timer(true);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+
+            if ui.feedback_open {
+                let mut hit: Option<HitAction> = None;
+                for (_, r, act) in ui.hit_zones.iter().rev() {
+                    if r.contains(mx, my) {
+                        hit = Some(act.clone());
+                        break;
+                    }
+                }
+                let is_dbl_text = if let Some(ref act) = hit {
+                    let same = ui.last_text_click.as_ref().is_some_and(|(prev, t)| {
+                        std::mem::discriminant(prev) == std::mem::discriminant(act)
+                            && t.elapsed().as_millis() <= 400
+                    });
+                    ui.last_text_click = Some((act.clone(), Instant::now()));
+                    same
+                } else {
+                    ui.last_text_click = None;
+                    false
+                };
+                if let Some(act) = hit {
+                    ui.handle_feedback_action(hwnd, act, mx, my, is_dbl_text);
+                } else {
+                    ui.feedback_open = false;
                 }
                 ui.ensure_anim_timer(true);
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -6882,6 +6969,19 @@ unsafe extern "system" fn window_proc(
                         ui.state.eq_custom_colors = default_eq_custom_colors();
                         save_state(&ui.state);
                     }
+                    act @ (HitAction::OpenFeedbackModal
+                    | HitAction::CloseFeedbackModal
+                    | HitAction::FeedbackSetKind(_)
+                    | HitAction::FeedbackFocusTitle
+                    | HitAction::FeedbackFocusBody
+                    | HitAction::FeedbackAttachPhoto
+                    | HitAction::FeedbackRemovePhoto(_)
+                    | HitAction::FeedbackToggleSysInfo
+                    | HitAction::FeedbackSubmit
+                    | HitAction::FeedbackOpenPhotoFolder
+                    | HitAction::FeedbackModalNoop) => {
+                        ui.handle_feedback_action(hwnd, act, mx, my, is_dbl_text);
+                    }
                     act @ (HitAction::OnboardingSetLang(_)
                     | HitAction::OnboardingNext
                     | HitAction::OnboardingBack
@@ -7333,6 +7433,64 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
 
+            if ui.feedback_open {
+                if vk == VK_ESCAPE {
+                    ui.feedback_open = false;
+                    ui.ensure_anim_timer(true);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                    return 0;
+                }
+                if vk == VK_TAB {
+                    ui.feedback_focus = if ui.feedback_focus == 1 { 2 } else { 1 };
+                    ui.caret_blink_t = 0.0;
+                    ui.ensure_anim_timer(true);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                    return 0;
+                }
+                if ui.feedback_focus == 1 {
+                    if apply_text_edit_keydown(
+                        &mut ui.feedback_title_cur,
+                        &mut ui.feedback_title,
+                        vk,
+                        ctrl,
+                        shift,
+                        120,
+                    )
+                    .is_some()
+                    {
+                        ui.caret_blink_t = 0.0;
+                        ui.ensure_anim_timer(true);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                        return 0;
+                    }
+                    if vk == VK_RETURN {
+                        ui.feedback_focus = 2;
+                        ui.caret_blink_t = 0.0;
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    return 0;
+                }
+                if ui.feedback_focus == 2 {
+                    if apply_text_edit_keydown(
+                        &mut ui.feedback_body_cur,
+                        &mut ui.feedback_body,
+                        vk,
+                        ctrl,
+                        shift,
+                        600,
+                    )
+                    .is_some()
+                    {
+                        ui.caret_blink_t = 0.0;
+                        ui.ensure_anim_timer(true);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                        return 0;
+                    }
+                    return 0;
+                }
+                return 0;
+            }
+
             if ctrl && vk == b'F' as u16 {
                 ui.switch_right_tab(RightTab::Library);
                 ui.search_focused = true;
@@ -7625,6 +7783,22 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_CHAR => {
+            if ui.feedback_open {
+                if let Some(ch) = char::from_u32(wparam as u32) {
+                    if !ch.is_control() {
+                        if ui.feedback_focus == 1 {
+                            ui.feedback_title_cur.insert_char(&mut ui.feedback_title, ch, 120);
+                            ui.caret_blink_t = 0.0;
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        } else if ui.feedback_focus == 2 {
+                            ui.feedback_body_cur.insert_char(&mut ui.feedback_body, ch, 600);
+                            ui.caret_blink_t = 0.0;
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                }
+                return 0;
+            }
             if ui.editing_lyric_idx.is_some() && ui.right_tab == RightTab::Lyrics {
                 if let Some(ch) = char::from_u32(wparam as u32) {
                     if !ch.is_control() {
@@ -8757,16 +8931,26 @@ unsafe fn paint_ui(ui: &mut UiState) {
     }
 
     let btn_new_group = RectF::new(list_outer.right - 98.0, list_outer.top + 10.0, list_outer.right - 12.0, list_outer.top + 38.0);
+    let btn_feedback_top = RectF::new(list_outer.right - 134.0, list_outer.top + 10.0, list_outer.right - 12.0, list_outer.top + 38.0);
     let show_new_grp_btn = matches!(ui.right_tab, RightTab::Library | RightTab::Groups);
+    let show_feedback_top_btn = ui.right_tab == RightTab::Settings;
     if show_new_grp_btn {
         let hg = ui.hover_weight(35, btn_new_group.contains(mx, my));
         d2d.draw_button(btn_new_group, 8.0, hg, ButtonStyle::SoftActive, if is_en { "+ Group" } else { "+ Группа" }, FontKind::Badge);
+    } else if show_feedback_top_btn {
+        let hf = ui.hover_weight(849, btn_feedback_top.contains(mx, my));
+        d2d.draw_button(
+            btn_feedback_top,
+            8.0,
+            hf,
+            ButtonStyle::SoftActive,
+            if is_en { "Feedback / Bug" } else { "Обратная связь" },
+            FontKind::Badge,
+        );
     } else {
         let right_hdr_info = RectF::new(seg_box.right + 8.0, list_outer.top + 10.0, list_outer.right - 14.0, list_outer.top + 38.0);
         let info_txt = if ui.right_tab == RightTab::Online {
             if is_en { "Download music".to_string() } else { "Скачать музыку".to_string() }
-        } else if ui.right_tab == RightTab::Settings {
-            if is_en { "Mini-player".to_string() } else { "Мини-плеер".to_string() }
         } else if ui.right_tab == RightTab::Lyrics {
             match (&ui.lyrics_data, ui.lyrics_loading) {
                 (_, true) => if is_en { "Searching…".to_string() } else { "Ищем титры…".to_string() },
@@ -8864,6 +9048,8 @@ unsafe fn paint_ui(ui: &mut UiState) {
     ui.hit_zones.push((34, tab_rects[4], HitAction::TabSettings));
     if show_new_grp_btn {
         ui.hit_zones.push((35, btn_new_group, HitAction::OpenCreateGroup));
+    } else if show_feedback_top_btn {
+        ui.hit_zones.push((849, btn_feedback_top, HitAction::OpenFeedbackModal));
     }
 
     // Скроллбар правой панели
@@ -8891,6 +9077,10 @@ unsafe fn paint_ui(ui: &mut UiState) {
         paint_delete_confirm_modal(&d2d, ui, w, h, mx, my, del_idx);
     }
 
+    if ui.feedback_open {
+        paint_feedback_modal(&d2d, ui, w, h, mx, my);
+    }
+
     if ui.onboarding.is_animating() {
         onboarding::paint_onboarding(&d2d, ui, w, h, mx, my);
     }
@@ -8902,6 +9092,7 @@ unsafe fn paint_ui(ui: &mut UiState) {
     };
     let over_settings_controls = !ui.onboarding.open
         && ui.delete_confirm_idx.is_none()
+        && !ui.feedback_open
         && ui.right_tab == RightTab::Settings
         && ui.list_rect.contains(mx, my)
         && (slider_hit_hover(ui.dot_size_slider_rect)
@@ -8946,14 +9137,18 @@ unsafe fn paint_ui(ui: &mut UiState) {
                 | HitAction::AppNameBox
                 | HitAction::GroupNameBox
                 | HitAction::LyricEditBox
+                | HitAction::FeedbackFocusTitle
+                | HitAction::FeedbackFocusBody
         )
     };
     let over_text = !ui.onboarding.open
         && ui.delete_confirm_idx.is_none()
         && ui.hit_zones.iter().rev().any(|(_, r, act)| is_text_zone(act) && r.contains(mx, my));
     OVER_TEXT_INPUT.store(over_text, Ordering::Relaxed);
-    let over_any = if ui.onboarding.open {
-        ui.hit_zones.iter().any(|(_, r, _)| r.contains(mx, my))
+    let over_any = if ui.onboarding.open || ui.feedback_open {
+        ui.hit_zones
+            .iter()
+            .any(|(_, r, act)| !matches!(act, HitAction::FeedbackModalNoop | HitAction::CloseFeedbackModal) && r.contains(mx, my))
     } else {
         ui.hit_zones.iter().any(|(_, r, _)| r.contains(mx, my))
             || over_settings_controls
@@ -8966,6 +9161,9 @@ unsafe fn paint_ui(ui: &mut UiState) {
     if !d2d.end_draw() {
         ui.custom_bg_bmp = None;
         ui.custom_avatar_bmp = None;
+        for th in &mut ui.feedback_thumbs {
+            *th = None;
+        }
     }
     ui.d2d = Some(d2d);
 }
@@ -10921,7 +11119,7 @@ fn paint_settings_panel(
     let content_h = match ui.settings_room {
         SettingsRoom::Pill => rooms_h + gap + 574.0 + gap + 496.0,
         SettingsRoom::Dot => rooms_h + gap + 494.0 + gap + 496.0,
-        SettingsRoom::Playback => rooms_h + gap + 162.0 + gap + 148.0 + gap + 106.0,
+        SettingsRoom::Playback => rooms_h + gap + 162.0 + gap + 148.0 + gap + 106.0 + gap + 104.0,
         SettingsRoom::Customization => rooms_h + gap + 330.0 + gap + 286.0 + gap + 174.0 + gap + eq_card_h,
     };
 
@@ -11739,6 +11937,50 @@ fn paint_settings_panel(
             }
             if let Some(cb) = b_wel.intersect(list_r) {
                 ui.hit_zones.push((838, cb, HitAction::ReplayOnboarding));
+            }
+
+            // Карточка 4: Обратная связь и баг-репорты
+            let cfb_top = cl.bottom + gap;
+            let cfb = RectF::new(list_r.left + slide_x, cfb_top, list_r.right + slide_x, cfb_top + 104.0);
+            d2d.draw_card(
+                cfb,
+                14.0,
+                ct,
+                cb,
+                rgba(255, 255, 255, 0.12 * room_alpha),
+                with_alpha_helper(COLOR_HIGHLIGHT, room_alpha),
+            );
+            d2d.draw_text(
+                if is_en { "Feedback & Bug Reports" } else { "Обратная связь и помощь" },
+                RectF::new(cfb.left + 16.0, cfb.top + 11.0, cfb.left + 320.0, cfb.top + 37.0),
+                FontKind::Bold,
+                with_alpha_helper(COLOR_TEXT, room_alpha),
+                HAlign::Left,
+            );
+            d2d.draw_text(
+                if is_en {
+                    "Report a bug, suggest a feature, and attach screenshots"
+                } else {
+                    "Сообщить об ошибке, предложить идею и прикрепить фото"
+                },
+                RectF::new(cfb.left + 16.0, cfb.top + 56.0, cfb.right - 236.0, cfb.top + 88.0),
+                FontKind::Small,
+                with_alpha_helper(COLOR_MUTED, 0.90 * room_alpha),
+                HAlign::Left,
+            );
+            let b_fb = RectF::new(cfb.right - 224.0, cfb.top + 56.0, cfb.right - 16.0, cfb.top + 88.0);
+            let h_fb = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 839, b_fb.contains(mx, my));
+            d2d.draw_button_alpha(
+                b_fb,
+                9.0,
+                h_fb,
+                ButtonStyle::Accent,
+                if is_en { "Report Issue / Idea" } else { "Написать разработчику" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            if let Some(cb) = b_fb.intersect(list_r) {
+                ui.hit_zones.push((839, cb, HitAction::OpenFeedbackModal));
             }
         }
 
@@ -13184,9 +13426,9 @@ fn paint_online_import_panel(
         d2d,
         &ui.import_url,
         if is_en {
-            "Paste a Spotify / SoundCloud / Yandex Music playlist, album or track link…"
+            "Paste Apple Music / Spotify / YouTube Music / Deezer / Tidal / SoundCloud link…"
         } else {
-            "Вставьте ссылку на плейлист, альбом или трек Spotify / SoundCloud / Яндекс Музыки…"
+            "Вставьте ссылку Apple Music / Spotify / YouTube Music / Deezer / Tidal / SoundCloud…"
         },
         text_r,
         FontKind::Small,
@@ -13254,9 +13496,9 @@ fn paint_online_import_panel(
     let Some(pl) = ui.import_playlist.clone() else {
         d2d.draw_text(
             if is_en {
-                "Supported public playlists & tracks:\n• Spotify (open.spotify.com/playlist/... or /album/... or /track/...)\n• SoundCloud (soundcloud.com/.../sets/...)\n• Yandex Music (music.yandex.ru/...)\n\nClick \"Paste\" (or Ctrl+V) and \"Load\"."
+                "Supported public playlists, albums & tracks:\n• Apple Music (music.apple.com/...)\n• Spotify (open.spotify.com/...)\n• YouTube Music & YouTube (music.youtube.com, youtube.com)\n• Deezer (deezer.com), Tidal (tidal.com), Bandcamp, Amazon Music\n• SoundCloud (soundcloud.com), Yandex Music (music.yandex.ru)\n\nClick \"Paste\" (or Ctrl+V) and \"Load\"."
             } else {
-                "Поддерживаются публичные плейлисты и треки:\n• Spotify (open.spotify.com/playlist/... или /album/... или /track/...)\n• SoundCloud (soundcloud.com/.../sets/...)\n• Яндекс Музыка (music.yandex.ru/...)\n\nНажмите «Вставить» (или Ctrl+V) и «Загрузить»."
+                "Поддерживаются публичные плейлисты, альбомы и треки:\n• Apple Music / iPhone (music.apple.com/...)\n• Spotify (open.spotify.com/...)\n• YouTube Music и YouTube (music.youtube.com, youtube.com)\n• Deezer (deezer.com), Tidal (tidal.com), Bandcamp, Amazon Music\n• SoundCloud (soundcloud.com), Яндекс Музыка (music.yandex.ru)\n\nНажмите «Вставить» (или Ctrl+V) и «Загрузить»."
             },
             body_r,
             FontKind::SmallWrap,
@@ -13546,4 +13788,616 @@ unsafe fn read_clipboard_text() -> Option<String> {
     } else {
         Some(cleaned)
     }
+}
+
+impl UiState {
+    fn handle_feedback_action(&mut self, hwnd: HWND, act: HitAction, mx: f32, _my: f32, is_dbl_text: bool) {
+        match act {
+            HitAction::OpenFeedbackModal => {
+                self.feedback_open = true;
+                self.feedback_modal_t = 0.0;
+                self.feedback_focus = 1;
+                self.feedback_status = None;
+                self.search_focused = false;
+                self.online_search_focused = false;
+                self.import_url_focused = false;
+                self.app_name_focused = false;
+                self.caret_blink_t = 0.0;
+            }
+            HitAction::CloseFeedbackModal => {
+                self.feedback_open = false;
+            }
+            HitAction::FeedbackSetKind(k) => {
+                self.feedback_kind = k;
+                self.feedback_status = None;
+            }
+            HitAction::FeedbackFocusTitle => {
+                self.feedback_focus = 1;
+                self.caret_blink_t = 0.0;
+                if is_dbl_text {
+                    self.feedback_title_cur.select_all(&self.feedback_title);
+                } else if let Some(ref d2d) = self.d2d {
+                    let rel_x = mx - self.feedback_title_rect.left;
+                    self.feedback_title_cur.set_from_click_x(d2d, &self.feedback_title, FontKind::Regular, rel_x);
+                }
+            }
+            HitAction::FeedbackFocusBody => {
+                self.feedback_focus = 2;
+                self.caret_blink_t = 0.0;
+                if is_dbl_text {
+                    self.feedback_body_cur.select_all(&self.feedback_body);
+                } else if let Some(ref d2d) = self.d2d {
+                    let rel_x = mx - self.feedback_body_rect.left;
+                    self.feedback_body_cur.set_from_click_x(d2d, &self.feedback_body, FontKind::Small, rel_x);
+                }
+            }
+            HitAction::FeedbackAttachPhoto => {
+                if self.feedback_photos.len() < 4 {
+                    let title = if self.state.language.is_en() {
+                        "Attach screenshot or photo"
+                    } else {
+                        "Прикрепить скриншот или фото"
+                    };
+                    if let Some(path) = unsafe { pick_image_dialog_titled(hwnd, title) } {
+                        let bmp = fs::read(&path)
+                            .ok()
+                            .and_then(|bytes| metadata::decode_cover_bgra(&bytes, 128))
+                            .and_then(|(w, h, bgra)| self.d2d.as_ref().and_then(|d| d.create_bitmap_bgra(w, h, &bgra)));
+                        self.feedback_photos.push(path);
+                        self.feedback_thumbs.push(bmp);
+                        self.feedback_status = None;
+                    }
+                }
+            }
+            HitAction::FeedbackRemovePhoto(idx) => {
+                if idx < self.feedback_photos.len() {
+                    self.feedback_photos.remove(idx);
+                }
+                if idx < self.feedback_thumbs.len() {
+                    self.feedback_thumbs.remove(idx);
+                }
+            }
+            HitAction::FeedbackToggleSysInfo => {
+                self.feedback_include_sysinfo = !self.feedback_include_sysinfo;
+            }
+            HitAction::FeedbackSubmit => {
+                submit_feedback(self);
+            }
+            HitAction::FeedbackOpenPhotoFolder => {
+                if let Some(first) = self.feedback_photos.first() {
+                    unsafe { open_folder_select_file(first) };
+                }
+            }
+            HitAction::FeedbackModalNoop => {}
+            _ => {}
+        }
+    }
+}
+
+fn paint_feedback_modal(
+    d2d: &D2DContext,
+    ui: &mut UiState,
+    w: f32,
+    h: f32,
+    mx: f32,
+    my: f32,
+) {
+    let t = ui.feedback_modal_t.clamp(0.0, 1.0);
+    let e = 1.0 - (1.0 - t).powi(3);
+    let scale = 0.94 + 0.06 * e;
+    let is_en = ui.state.language.is_en();
+
+    // Ensure bitmaps for attached photos exist if D2D context recreated
+    for idx in 0..ui.feedback_photos.len() {
+        if idx >= ui.feedback_thumbs.len() {
+            ui.feedback_thumbs.push(None);
+        }
+        if ui.feedback_thumbs[idx].is_none() {
+            if let Ok(bytes) = fs::read(&ui.feedback_photos[idx]) {
+                if let Some((bw, bh, bgra)) = metadata::decode_cover_bgra(&bytes, 128) {
+                    ui.feedback_thumbs[idx] = d2d.create_bitmap_bgra(bw, bh, &bgra);
+                }
+            }
+        }
+    }
+
+    d2d.fill_rect(RectF::new(0.0, 0.0, w, h), rgba(5, 5, 9, 0.72 * e));
+
+    let mw = 560.0 * scale;
+    let mh = 456.0 * scale;
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    let modal = RectF::new(cx - mw * 0.5, cy - mh * 0.5, cx + mw * 0.5, cy + mh * 0.5);
+
+    d2d.fill_round_rect(
+        RectF::new(modal.left + 4.0, modal.top + 10.0, modal.right - 4.0, modal.bottom + 14.0),
+        18.0,
+        rgba(0, 0, 0, 0.58 * e),
+    );
+    let top_accent = match ui.feedback_kind {
+        0 => rgba(235, 86, 102, 0.45 * e),
+        1 => rgba(105, 175, 255, 0.45 * e),
+        _ => rgba(255, 255, 255, 0.28 * e),
+    };
+    d2d.draw_card(
+        modal,
+        16.0,
+        rgba(22, 22, 29, 0.99 * e),
+        rgba(13, 13, 18, 0.99 * e),
+        rgba(255, 255, 255, 0.16 * e),
+        top_accent,
+    );
+
+    let pad = 22.0;
+    let inner_l = modal.left + pad;
+    let inner_r = modal.right - pad;
+
+    d2d.draw_text(
+        if is_en { "Feedback & Bug Report" } else { "Обратная связь и помощь" },
+        RectF::new(inner_l, modal.top + 16.0, inner_r - 40.0, modal.top + 42.0),
+        FontKind::Heading,
+        rgba(252, 252, 255, e),
+        HAlign::Left,
+    );
+    d2d.draw_text(
+        if is_en {
+            "Send a bug report or idea directly to GitHub Issues with screenshots"
+        } else {
+            "Опишите проблему или идею и прикрепите скриншоты — откроется на GitHub"
+        },
+        RectF::new(inner_l, modal.top + 42.0, inner_r - 40.0, modal.top + 60.0),
+        FontKind::Small,
+        rgba(170, 172, 186, 0.88 * e),
+        HAlign::Left,
+    );
+
+    let b_close = RectF::new(inner_r - 30.0, modal.top + 16.0, inner_r, modal.top + 46.0);
+    let h_close = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 970, b_close.contains(mx, my));
+    d2d.fill_round_rect(b_close, 8.0, rgba(255, 255, 255, (0.04 + 0.12 * h_close) * e));
+    d2d.draw_icon_close((b_close.left + b_close.right) * 0.5, (b_close.top + b_close.bottom) * 0.5, 6.0, rgba(220, 222, 234, e));
+
+    // Category tabs
+    let cat_y = modal.top + 70.0;
+    let cat_gap = 8.0;
+    let cat_w = (inner_r - inner_l - cat_gap * 2.0) / 3.0;
+    let cats = if is_en {
+        [(0u8, "Bug"), (1, "Idea"), (2, "Other")]
+    } else {
+        [(0u8, "Баг"), (1, "Идея"), (2, "Другое")]
+    };
+    let mut cat_hits = Vec::with_capacity(3);
+    for (ci, &(k, lbl)) in cats.iter().enumerate() {
+        let x = inner_l + ci as f32 * (cat_w + cat_gap);
+        let cr = RectF::new(x, cat_y, x + cat_w, cat_y + 30.0);
+        let hc = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 971 + ci as u64, cr.contains(mx, my));
+        let active = ui.feedback_kind == k;
+        d2d.draw_button_alpha(
+            cr,
+            9.0,
+            hc,
+            if active { ButtonStyle::Accent } else { ButtonStyle::Default },
+            lbl,
+            FontKind::Badge,
+            e,
+        );
+        cat_hits.push((971 + ci as u64, cr, HitAction::FeedbackSetKind(k)));
+    }
+
+    // Title box
+    let t_lbl_y = cat_y + 40.0;
+    d2d.draw_text(
+        if is_en { "Short summary" } else { "Короткий заголовок" },
+        RectF::new(inner_l, t_lbl_y, inner_r, t_lbl_y + 18.0),
+        FontKind::Small,
+        rgba(175, 178, 192, 0.88 * e),
+        HAlign::Left,
+    );
+    let title_box = RectF::new(inner_l, t_lbl_y + 20.0, inner_r, t_lbl_y + 56.0);
+    let h_title = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 974, title_box.contains(mx, my));
+    let t_brd = if ui.feedback_focus == 1 {
+        rgba(245, 245, 255, e)
+    } else {
+        lerp_color(rgba(255, 255, 255, 0.14 * e), rgba(255, 255, 255, 0.34 * e), h_title)
+    };
+    d2d.fill_round_grad(title_box, 9.0, rgba(18, 18, 24, 0.96 * e), rgba(12, 12, 17, 0.96 * e));
+    d2d.draw_round_rect(title_box, 9.0, t_brd, 1.0);
+    let title_text_r = RectF::new(title_box.left + 12.0, title_box.top, title_box.right - 12.0, title_box.bottom);
+    ui.feedback_title_rect = title_text_r;
+    draw_editable_text(
+        d2d,
+        &ui.feedback_title,
+        if is_en { "E.g. Apple Music playlist import failed…" } else { "Например: Не импортируется плейлист или баг в пилюле…" },
+        title_text_r,
+        FontKind::Regular,
+        ui.feedback_focus == 1,
+        &ui.feedback_title_cur,
+        ui.caret_blink_t,
+        rgba(248, 248, 252, e),
+        rgba(130, 134, 150, 0.78 * e),
+    );
+
+    // Description box
+    let b_lbl_y = title_box.bottom + 12.0;
+    d2d.draw_text(
+        if is_en { "Details (what happened or what to improve)" } else { "Подробности (что случилось или что улучшить)" },
+        RectF::new(inner_l, b_lbl_y, inner_r, b_lbl_y + 18.0),
+        FontKind::Small,
+        rgba(175, 178, 192, 0.88 * e),
+        HAlign::Left,
+    );
+    let body_box = RectF::new(inner_l, b_lbl_y + 20.0, inner_r, b_lbl_y + 58.0);
+    let h_body = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 975, body_box.contains(mx, my));
+    let b_brd = if ui.feedback_focus == 2 {
+        rgba(245, 245, 255, e)
+    } else {
+        lerp_color(rgba(255, 255, 255, 0.14 * e), rgba(255, 255, 255, 0.34 * e), h_body)
+    };
+    d2d.fill_round_grad(body_box, 9.0, rgba(18, 18, 24, 0.96 * e), rgba(12, 12, 17, 0.96 * e));
+    d2d.draw_round_rect(body_box, 9.0, b_brd, 1.0);
+    let body_text_r = RectF::new(body_box.left + 12.0, body_box.top, body_box.right - 12.0, body_box.bottom);
+    ui.feedback_body_rect = body_text_r;
+    draw_editable_text(
+        d2d,
+        &ui.feedback_body,
+        if is_en { "Describe steps to reproduce, link, or expected behavior…" } else { "Опишите шаги, ссылку или что именно пошло не так…" },
+        body_text_r,
+        FontKind::Small,
+        ui.feedback_focus == 2,
+        &ui.feedback_body_cur,
+        ui.caret_blink_t,
+        rgba(248, 248, 252, e),
+        rgba(130, 134, 150, 0.78 * e),
+    );
+
+    // Screenshots / photos section
+    let ph_box = RectF::new(inner_l, body_box.bottom + 14.0, inner_r, body_box.bottom + 114.0);
+    d2d.fill_round_rect(ph_box, 10.0, rgba(255, 255, 255, 0.03 * e));
+    d2d.draw_round_rect(ph_box, 10.0, rgba(255, 255, 255, 0.09 * e), 1.0);
+    d2d.draw_text(
+        &if is_en {
+            format!("Screenshots / Photos ({}/4)", ui.feedback_photos.len())
+        } else {
+            format!("Скриншоты / Фото ({}/4)", ui.feedback_photos.len())
+        },
+        RectF::new(ph_box.left + 12.0, ph_box.top + 8.0, ph_box.right - 250.0, ph_box.top + 32.0),
+        FontKind::Badge,
+        rgba(220, 222, 234, 0.92 * e),
+        HAlign::Left,
+    );
+
+    let b_attach = RectF::new(ph_box.right - 146.0, ph_box.top + 7.0, ph_box.right - 10.0, ph_box.top + 33.0);
+    let can_attach = ui.feedback_photos.len() < 4;
+    let h_att = can_attach.then(|| hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 976, b_attach.contains(mx, my))).unwrap_or(0.0);
+    if can_attach {
+        d2d.draw_button_alpha(
+            b_attach,
+            8.0,
+            h_att,
+            ButtonStyle::SoftActive,
+            if is_en { "+ Attach photo" } else { "+ Прикрепить фото" },
+            FontKind::Badge,
+            e,
+        );
+    }
+    let b_folder = RectF::new(b_attach.left - 116.0, ph_box.top + 7.0, b_attach.left - 8.0, ph_box.top + 33.0);
+    let show_folder = !ui.feedback_photos.is_empty();
+    if show_folder {
+        let h_fld = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 977, b_folder.contains(mx, my));
+        d2d.draw_button_alpha(
+            b_folder,
+            8.0,
+            h_fld,
+            ButtonStyle::Default,
+            if is_en { "Open folder" } else { "Папка фото" },
+            FontKind::Badge,
+            e,
+        );
+    }
+
+    let mut photo_rm_hits = Vec::new();
+    if ui.feedback_photos.is_empty() {
+        d2d.draw_text(
+            if is_en {
+                "Optional: attach screenshots to auto-copy to clipboard for instant Ctrl+V on GitHub"
+            } else {
+                "По желанию: прикрепите скриншот — при отправке он скопируется для вставки по Ctrl+V"
+            },
+            RectF::new(ph_box.left + 12.0, ph_box.top + 44.0, ph_box.right - 12.0, ph_box.bottom - 10.0),
+            FontKind::SmallWrap,
+            rgba(145, 148, 165, 0.85 * e),
+            HAlign::Left,
+        );
+    } else {
+        let tw = 66.0;
+        let th = 48.0;
+        let ty = ph_box.top + 42.0;
+        for idx in 0..ui.feedback_photos.len().min(4) {
+            let tx = ph_box.left + 12.0 + idx as f32 * (tw + 10.0);
+            let tr = RectF::new(tx, ty, tx + tw, ty + th);
+            if let Some(Some(bmp)) = ui.feedback_thumbs.get(idx) {
+                d2d.draw_bitmap_cover_round(bmp, tr, 7.0, e);
+            } else {
+                d2d.fill_round_rect(tr, 7.0, rgba(35, 36, 46, e));
+                d2d.draw_text("IMG", tr, FontKind::Badge, rgba(200, 205, 220, e), HAlign::Center);
+            }
+            d2d.draw_round_rect(tr, 7.0, rgba(255, 255, 255, 0.22 * e), 1.0);
+
+            let rm = RectF::new(tr.right - 16.0, tr.top + 2.0, tr.right - 2.0, tr.top + 16.0);
+            let hr = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 980 + idx as u64, rm.contains(mx, my));
+            d2d.fill_round_rect(rm, 7.0, rgba(16, 16, 22, (0.78 + 0.18 * hr) * e));
+            d2d.draw_icon_close((rm.left + rm.right) * 0.5, (rm.top + rm.bottom) * 0.5, 3.6, rgba(255, 220, 224, e));
+            photo_rm_hits.push((980 + idx as u64, rm, HitAction::FeedbackRemovePhoto(idx)));
+        }
+    }
+
+    // Bottom row: sysinfo toggle + Submit button
+    let bot_y = ph_box.bottom + 14.0;
+    let b_sys = RectF::new(inner_l, bot_y, inner_l + 232.0, bot_y + 34.0);
+    let h_sys = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 978, b_sys.contains(mx, my));
+    d2d.draw_button_alpha(
+        b_sys,
+        9.0,
+        h_sys,
+        if ui.feedback_include_sysinfo { ButtonStyle::SoftActive } else { ButtonStyle::Default },
+        if ui.feedback_include_sysinfo {
+            if is_en { "✓ App & OS info" } else { "✓ Версия и система" }
+        } else if is_en {
+            "App & OS info: Off"
+        } else {
+            "Версия и система: Выкл"
+        },
+        FontKind::Badge,
+        e,
+    );
+
+    let b_sub = RectF::new(inner_r - 208.0, bot_y, inner_r, bot_y + 34.0);
+    let h_sub = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 979, b_sub.contains(mx, my));
+    d2d.draw_button_alpha(
+        b_sub,
+        10.0,
+        h_sub,
+        ButtonStyle::Accent,
+        if is_en { "Send to GitHub  ↗" } else { "Отправить на GitHub  ↗" },
+        FontKind::SemiBold,
+        e,
+    );
+
+    if let Some(ref msg) = ui.feedback_status {
+        d2d.draw_text(
+            msg,
+            RectF::new(inner_l, bot_y + 40.0, inner_r, modal.bottom - 10.0),
+            FontKind::SmallWrap,
+            rgba(142, 232, 178, 0.95 * e),
+            HAlign::Left,
+        );
+    } else {
+        d2d.draw_text(
+            if is_en {
+                "Tab — switch field • Esc — close"
+            } else {
+                "Tab — переключить поле • Esc — закрыть"
+            },
+            RectF::new(inner_l, bot_y + 42.0, inner_r, modal.bottom - 10.0),
+            FontKind::Small,
+            rgba(130, 134, 150, 0.72 * e),
+            HAlign::Left,
+        );
+    }
+
+    ui.hit_zones.clear();
+    ui.hit_zones.push((968, RectF::new(0.0, 0.0, w, h), HitAction::CloseFeedbackModal));
+    ui.hit_zones.push((969, modal, HitAction::FeedbackModalNoop));
+    ui.hit_zones.push((970, b_close, HitAction::CloseFeedbackModal));
+    for h in cat_hits {
+        ui.hit_zones.push(h);
+    }
+    ui.hit_zones.push((974, title_box, HitAction::FeedbackFocusTitle));
+    ui.hit_zones.push((975, body_box, HitAction::FeedbackFocusBody));
+    if can_attach {
+        ui.hit_zones.push((976, b_attach, HitAction::FeedbackAttachPhoto));
+    }
+    if show_folder {
+        ui.hit_zones.push((977, b_folder, HitAction::FeedbackOpenPhotoFolder));
+    }
+    for h in photo_rm_hits {
+        ui.hit_zones.push(h);
+    }
+    ui.hit_zones.push((978, b_sys, HitAction::FeedbackToggleSysInfo));
+    ui.hit_zones.push((979, b_sub, HitAction::FeedbackSubmit));
+}
+
+fn urlencode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn submit_feedback(ui: &mut UiState) {
+    let is_en = ui.state.language.is_en();
+    let label = match ui.feedback_kind {
+        0 => "bug",
+        1 => "enhancement",
+        _ => "question",
+    };
+    let prefix = match ui.feedback_kind {
+        0 => "[Bug] ",
+        1 => "[Feature] ",
+        _ => "",
+    };
+    let title_raw = ui.feedback_title.trim();
+    let title_full = if title_raw.is_empty() {
+        if is_en {
+            format!("{prefix}Feedback from Derzan Sound")
+        } else {
+            format!("{prefix}Отзыв о Derzan Sound")
+        }
+    } else {
+        format!("{prefix}{title_raw}")
+    };
+
+    let mut body = String::new();
+    let body_raw = ui.feedback_body.trim();
+    if !body_raw.is_empty() {
+        body.push_str(body_raw);
+        body.push_str("\n\n");
+    } else {
+        body.push_str(if is_en { "<!-- Describe details here -->\n\n" } else { "<!-- Опишите детали здесь -->\n\n" });
+    }
+
+    if !ui.feedback_photos.is_empty() {
+        body.push_str(if is_en {
+            "### Screenshots\n*(Press `Ctrl+V` below to paste the attached screenshot)*\n\n"
+        } else {
+            "### Скриншоты\n*(Нажмите `Ctrl+V` ниже, чтобы вставить прикреплённый скриншот)*\n\n"
+        });
+        unsafe { write_clipboard_files_and_dib(&ui.feedback_photos) };
+    }
+
+    if ui.feedback_include_sysinfo {
+        let lang = if is_en { "EN" } else { "RU" };
+        body.push_str(&format!(
+            "---\n**Environment:** Derzan Sound v{} · Windows · UI: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            lang
+        ));
+    }
+
+    let url = format!(
+        "https://github.com/dedpartizan/derzan-sound/issues/new?title={}&body={}&labels={}",
+        urlencode_component(&title_full),
+        urlencode_component(&body),
+        label
+    );
+    unsafe { open_url_in_browser(&url) };
+
+    ui.feedback_status = Some(if !ui.feedback_photos.is_empty() {
+        if is_en {
+            "Opened GitHub! Photo copied — press Ctrl+V in the GitHub description box (or drag from folder).".to_string()
+        } else {
+            "Открыто на GitHub! Фото скопировано — нажмите Ctrl+V в окне GitHub (или перетащите из папки).".to_string()
+        }
+    } else if is_en {
+        "Opened GitHub Issues in your browser — click Submit to publish!".to_string()
+    } else {
+        "Открыто в браузере на GitHub — осталось нажать кнопку отправки!".to_string()
+    });
+}
+
+unsafe fn open_url_in_browser(url: &str) {
+    let op = wide("open");
+    let u = wide(url);
+    ShellExecuteW(ptr::null_mut(), op.as_ptr(), u.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL);
+}
+
+unsafe fn open_folder_select_file(path: &Path) {
+    let op = wide("open");
+    let exe = wide("explorer.exe");
+    let param = wide(&format!("/select,\"{}\"", path.to_string_lossy()));
+    ShellExecuteW(ptr::null_mut(), op.as_ptr(), exe.as_ptr(), param.as_ptr(), ptr::null(), SW_SHOWNORMAL);
+}
+
+unsafe fn write_clipboard_files_and_dib(paths: &[PathBuf]) {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_DIB: u32 = 8;
+    const CF_HDROP: u32 = 15;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct DROPFILES {
+        pFiles: u32,
+        pt: POINT,
+        fNC: i32,
+        fWide: i32,
+    }
+
+    if paths.is_empty() || OpenClipboard(ptr::null_mut()) == 0 {
+        return;
+    }
+    EmptyClipboard();
+
+    // 1. CF_HDROP: list of attached image files
+    let mut files_u16: Vec<u16> = Vec::new();
+    for p in paths {
+        files_u16.extend(p.as_os_str().encode_wide());
+        files_u16.push(0);
+    }
+    files_u16.push(0);
+    let hdr_sz = std::mem::size_of::<DROPFILES>();
+    let total_drop = hdr_sz + files_u16.len() * std::mem::size_of::<u16>();
+    let h_drop = GlobalAlloc(GMEM_MOVEABLE, total_drop);
+    if !h_drop.is_null() {
+        let p_mem = GlobalLock(h_drop) as *mut u8;
+        if !p_mem.is_null() {
+            let df = DROPFILES {
+                pFiles: hdr_sz as u32,
+                pt: POINT { x: 0, y: 0 },
+                fNC: 0,
+                fWide: 1,
+            };
+            ptr::write_unaligned(p_mem as *mut DROPFILES, df);
+            ptr::copy_nonoverlapping(
+                files_u16.as_ptr() as *const u8,
+                p_mem.add(hdr_sz),
+                files_u16.len() * std::mem::size_of::<u16>(),
+            );
+            GlobalUnlock(h_drop);
+            SetClipboardData(CF_HDROP, h_drop);
+        }
+    }
+
+    // 2. CF_DIB for first image so Ctrl+V works directly in GitHub / Chrome / Edge
+    if let Some(first) = paths.first() {
+        if let Ok(img) = image::open(first) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if w > 0 && h > 0 && w <= 4096 && h <= 4096 {
+                let dib_hdr_sz = std::mem::size_of::<BITMAPINFOHEADER>();
+                let px_bytes = (w as usize) * (h as usize) * 4;
+                let h_dib = GlobalAlloc(GMEM_MOVEABLE, dib_hdr_sz + px_bytes);
+                if !h_dib.is_null() {
+                    let p_dib = GlobalLock(h_dib) as *mut u8;
+                    if !p_dib.is_null() {
+                        let mut bmi: BITMAPINFOHEADER = std::mem::zeroed();
+                        bmi.biSize = dib_hdr_sz as u32;
+                        bmi.biWidth = w as i32;
+                        bmi.biHeight = h as i32; // bottom-up DIB
+                        bmi.biPlanes = 1;
+                        bmi.biBitCount = 32;
+                        bmi.biCompression = BI_RGB;
+                        bmi.biSizeImage = px_bytes as u32;
+                        ptr::write_unaligned(p_dib as *mut BITMAPINFOHEADER, bmi);
+
+                        let dst = std::slice::from_raw_parts_mut(p_dib.add(dib_hdr_sz), px_bytes);
+                        let raw = rgba.as_raw();
+                        let row_bytes = (w as usize) * 4;
+                        for y in 0..h as usize {
+                            let src_row = &raw[(h as usize - 1 - y) * row_bytes..(h as usize - y) * row_bytes];
+                            let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+                            for (dp, sp) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                                dp[0] = sp[2];
+                                dp[1] = sp[1];
+                                dp[2] = sp[0];
+                                dp[3] = sp[3];
+                            }
+                        }
+                        GlobalUnlock(h_dib);
+                        SetClipboardData(CF_DIB, h_dib);
+                    }
+                }
+            }
+        }
+    }
+
+    CloseClipboard();
 }

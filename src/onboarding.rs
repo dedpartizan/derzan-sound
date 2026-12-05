@@ -482,17 +482,33 @@ fn paint_onboarding_inner(
             HAlign::Center,
         );
 
-        // Row 1: 3 Service Bento Cards
+        // Row 1: 4 Service Bento Cards
         let r1_top = y_top + 96.0 + stagger_r1;
         let r1_h = 152.0;
-        let g3 = 14.0;
-        let w3 = (grid_w - g3 * 2.0) / 3.0;
+        let g4 = 12.0;
+        let w4 = (grid_w - g4 * 3.0) / 4.0;
 
         let services = [
             (
+                online::ImportPlatform::AppleMusic,
+                9513u64,
+                [250.0f32, 45.0, 72.0],
+                "AM",
+                "Apple Music",
+                if is_en { "Playlists & albums" } else { "Плейлисты и альбомы" },
+            ),
+            (
+                online::ImportPlatform::Spotify,
+                9512u64,
+                [30.0, 215.0, 96.0],
+                "SP",
+                "Spotify",
+                if is_en { "Playlists & albums" } else { "Плейлисты и альбомы" },
+            ),
+            (
                 online::ImportPlatform::SoundCloud,
                 9510u64,
-                [255.0f32, 108.0, 32.0],
+                [255.0, 108.0, 32.0],
                 "SC",
                 "SoundCloud",
                 if is_en { "Likes & playlists" } else { "Лайки и плейлисты" },
@@ -505,19 +521,11 @@ fn paint_onboarding_inner(
                 if is_en { "Yandex Music" } else { "Яндекс Музыка" },
                 if is_en { "Favorites & playlists" } else { "Любимые и плейлисты" },
             ),
-            (
-                online::ImportPlatform::Spotify,
-                9512u64,
-                [30.0, 215.0, 96.0],
-                "SP",
-                "Spotify",
-                if is_en { "Playlists & albums" } else { "Плейлисты и альбомы" },
-            ),
         ];
 
         for (i, &(plat, hit_id, acc_rgb, code, title, desc)) in services.iter().enumerate() {
-            let x = grid_l + i as f32 * (w3 + g3);
-            let base_r = RectF::new(x, r1_top, x + w3, r1_top + r1_h);
+            let x = grid_l + i as f32 * (w4 + g4);
+            let base_r = RectF::new(x, r1_top, x + w4, r1_top + r1_h);
             let hovered = base_r.contains(mx, my);
             if ob.open && ob.step == 1 && hovered {
                 ob.target_ambient_rgb = acc_rgb;
@@ -536,7 +544,7 @@ fn paint_onboarding_inner(
             d2d.fill_radial_glow(
                 cr.left + 38.0,
                 cr.top + 32.0,
-                w3 * 0.85,
+                w4 * 0.85,
                 r1_h * 0.85,
                 with_alpha_helper(accent, (0.055 + 0.14 * hw) * a1),
             );

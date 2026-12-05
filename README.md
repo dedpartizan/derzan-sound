@@ -37,9 +37,11 @@ No Electron, no WebView2, no Chromium bloat — just a **~3.8 MB single `.exe`**
   - Built-in `.lrc` timeline editor with waveform scrubbing, loop segment, ripple/single-line shift, and snap-to-playhead
   - Optional **Whisper AI** auto-sync for untimed tracks
 - **Online Search & Playlist Import**  
-  Search tracks online and import playlists from **SoundCloud**, **YouTube**, **Spotify**, and **Yandex Music**.
+  Search tracks online and import playlists, albums, or tracks by link from **Apple Music**, **Spotify**, **YouTube Music** / **YouTube**, **Deezer**, **Tidal**, **Bandcamp**, **Amazon Music**, **SoundCloud**, and **Yandex Music**.
 - **Flow Smart Playback & Custom Groups**  
   Adaptive Flow mode based on play/skip history, plus custom track groups with monogram/image avatars.
+- **Built-in Feedback & Bug Reporter**  
+  Report bugs or suggest features right from Settings with up to 4 attached screenshots (auto-copied to clipboard for instant `Ctrl+V` on GitHub Issues).
 - **Deep Visual Customization**  
   Custom background color or image with **Intensity**, **Dim**, and **Blur** (`0–100%`) sliders, independent fill opacity per window mode (Main Window, Pill compact/expanded, Vertical Pill compact/expanded), custom app title & icon, and full **English / Russian** localization.
 
@@ -48,7 +50,7 @@ No Electron, no WebView2, no Chromium bloat — just a **~3.8 MB single `.exe`**
 ## Download
 
 1. Grab the latest portable executable from [**Releases**](https://github.com/dedpartizan/derzan-sound/releases/latest):  
-   `Derzan-Sound-v1.0.0-win64.exe`
+   `Derzan-Sound-v1.1.0-win64.exe`
 2. Run it anywhere — no installer or runtime dependencies required (Windows 10 / 11 x64).
 3. On first launch, choose **EN** or **RU** and select your local music folder (MP3, FLAC, OGG/Vorbis, WAV supported).
 
@@ -85,10 +87,11 @@ The compiled binary will be at `target/release/derzan-sound-rs.exe`.
 - **Плавающая пилюля** (горизонтальная, вертикальная и компактная точка) с живыми субтитрами и настройкой прозрачности
 - **24-полосный эквалайзер**, реагирующий на басы: Монохром, Авто-цвет, **Под обложку** и ручная **Кисточка**
 - **Субтитры и встроенная Студия тайминга (`.lrc`)** + автосинхронизация через Whisper и поиск текстов в сети
-- **Поиск и импорт треков/плейлистов** (SoundCloud, YouTube, Spotify, Яндекс Музыка), умный режим **Поток** и пользовательские группы
+- **Импорт и поиск треков/плейлистов** по ссылкам из **Apple Music (iPhone)**, **Spotify**, **YouTube Music / YouTube**, **Deezer**, **Tidal**, **Bandcamp**, **Amazon Music**, **SoundCloud** и **Яндекс Музыки**, умный режим **Поток** и группы
+- **Встроенная кнопка «Обратная связь»** в настройках: можно описать баг/идею и прикрепить до 4 фото (скриншотов)
 - **Гибкая кастомизация**: свой фон (цвет или фото), размытие/затемнение/интенсивность, своё название и аватарка приложения, полный перевод **RU / EN**
 
-Скачать готовый `.exe`: [**Releases (v1.0.0)**](https://github.com/dedpartizan/derzan-sound/releases/latest)
+Скачать готовый `.exe`: [**Releases (v1.1.0)**](https://github.com/dedpartizan/derzan-sound/releases/latest)
 
 ---
 

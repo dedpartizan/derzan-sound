@@ -105,7 +105,13 @@ pub enum OnlineEvent {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ImportPlatform {
+    AppleMusic,
     Spotify,
+    YouTubeMusic,
+    Deezer,
+    Tidal,
+    Bandcamp,
+    AmazonMusic,
     SoundCloud,
     YandexMusic,
 }
@@ -113,7 +119,13 @@ pub enum ImportPlatform {
 impl ImportPlatform {
     pub fn label(self) -> &'static str {
         match self {
+            ImportPlatform::AppleMusic => "APPLE MUSIC",
             ImportPlatform::Spotify => "SPOTIFY",
+            ImportPlatform::YouTubeMusic => "YOUTUBE MUSIC",
+            ImportPlatform::Deezer => "DEEZER",
+            ImportPlatform::Tidal => "TIDAL",
+            ImportPlatform::Bandcamp => "BANDCAMP",
+            ImportPlatform::AmazonMusic => "AMAZON MUSIC",
             ImportPlatform::SoundCloud => "SOUNDCLOUD",
             ImportPlatform::YandexMusic => {
                 if crate::ui::is_en_global() {
@@ -880,9 +892,15 @@ fn fetch_ytdlp_import(
 
     if playlist_name.is_empty() {
         playlist_name = match platform {
+            ImportPlatform::AppleMusic => "Apple Music".to_string(),
+            ImportPlatform::Spotify => "Spotify".to_string(),
+            ImportPlatform::YouTubeMusic => "YouTube Music".to_string(),
+            ImportPlatform::Deezer => "Deezer".to_string(),
+            ImportPlatform::Tidal => "Tidal".to_string(),
+            ImportPlatform::Bandcamp => "Bandcamp".to_string(),
+            ImportPlatform::AmazonMusic => "Amazon Music".to_string(),
             ImportPlatform::SoundCloud => "SoundCloud".to_string(),
             ImportPlatform::YandexMusic => if en { "Yandex Music".to_string() } else { "Яндекс Музыка".to_string() },
-            ImportPlatform::Spotify => "Spotify".to_string(),
         };
     }
 
@@ -890,6 +908,672 @@ fn fetch_ytdlp_import(
         platform,
         name: playlist_name,
         tracks,
+    })
+}
+
+fn make_import_track(
+    idx: usize,
+    title: String,
+    artist: String,
+    duration_secs: f32,
+    download_url: String,
+    library_dir: &Path,
+) -> ImportTrack {
+    let full_title = if artist.is_empty() || title.contains(&artist) {
+        title.clone()
+    } else {
+        format!("{artist} — {title}")
+    };
+    let fallback_search = if artist.is_empty() {
+        format!("ytsearch1:{title} audio")
+    } else {
+        format!("ytsearch1:{artist} - {title} audio")
+    };
+    let status = if check_exists_in_library(library_dir, &full_title) {
+        ImportItemStatus::AlreadyExists
+    } else {
+        ImportItemStatus::Pending
+    };
+    ImportTrack {
+        idx,
+        title,
+        artist,
+        full_title,
+        duration_secs,
+        download_url,
+        fallback_search,
+        status,
+        error: None,
+    }
+}
+
+fn parse_iso8601_duration_secs(s: &str) -> f32 {
+    let s = s.trim();
+    if !s.starts_with('P') {
+        return s.parse::<f32>().unwrap_or(0.0).max(0.0);
+    }
+    let Some(t_pos) = s.find('T') else {
+        return 0.0;
+    };
+    let mut total = 0.0f32;
+    let mut num = String::new();
+    for ch in s[t_pos + 1..].chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num.push(ch);
+        } else {
+            let val = num.parse::<f32>().unwrap_or(0.0);
+            num.clear();
+            match ch {
+                'H' => total += val * 3600.0,
+                'M' => total += val * 60.0,
+                'S' => total += val,
+                _ => {}
+            }
+        }
+    }
+    total.max(0.0)
+}
+
+fn fetch_html_page(url: &str) -> Result<String, String> {
+    let en = crate::ui::is_en_global();
+    let resp = ureq::get(url)
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+        )
+        .set("Accept-Language", "en-US,en;q=0.9")
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .map_err(|e| {
+            if en {
+                format!("Network error: {e}")
+            } else {
+                format!("Ошибка сети: {e}")
+            }
+        })?;
+    resp.into_string().map_err(|e| {
+        if en {
+            format!("Response read error: {e}")
+        } else {
+            format!("Ошибка чтения ответа: {e}")
+        }
+    })
+}
+
+fn extract_json_ld_blocks(html: &str) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let low = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find("<script") {
+        let tag_start = pos + rel;
+        let Some(gt_rel) = low[tag_start..].find('>') else {
+            break;
+        };
+        let header = &low[tag_start..tag_start + gt_rel];
+        let body_start = tag_start + gt_rel + 1;
+        let Some(end_rel) = low[body_start..].find("</script>") else {
+            break;
+        };
+        let body_end = body_start + end_rel;
+        if header.contains("ld+json") {
+            let raw = html[body_start..body_end].trim();
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+                out.push(v);
+            }
+        }
+        pos = body_end + 9;
+    }
+    out
+}
+
+fn extract_script_json_by_id(html: &str, id_name: &str) -> Option<serde_json::Value> {
+    let pat1 = format!("id=\"{id_name}\"");
+    let pat2 = format!("id='{id_name}'");
+    let pos = html.find(&pat1).or_else(|| html.find(&pat2))?;
+    let gt = html[pos..].find('>')? + pos + 1;
+    let end = html[gt..].find("</script>")? + gt;
+    serde_json::from_str(html[gt..end].trim()).ok()
+}
+
+fn json_ld_artist_name(v: &serde_json::Value) -> String {
+    if let Some(a) = v.get("byArtist").or_else(|| v.get("artist")) {
+        if let Some(s) = a.as_str() {
+            return s.trim().to_string();
+        }
+        if let Some(s) = a.get("name").and_then(|x| x.as_str()) {
+            return s.trim().to_string();
+        }
+        if let Some(arr) = a.as_array() {
+            let names: Vec<&str> = arr
+                .iter()
+                .filter_map(|x| x.as_str().or_else(|| x.get("name").and_then(|n| n.as_str())))
+                .collect();
+            if !names.is_empty() {
+                return names.join(", ");
+            }
+        }
+    }
+    String::new()
+}
+
+fn collect_json_ld_node(
+    node: &serde_json::Value,
+    pl_name: &mut String,
+    tracks: &mut Vec<ImportTrack>,
+    seen: &mut std::collections::HashSet<(String, String)>,
+    library_dir: &Path,
+) {
+    if let Some(arr) = node.as_array() {
+        for item in arr {
+            collect_json_ld_node(item, pl_name, tracks, seen, library_dir);
+        }
+        return;
+    }
+    let Some(obj) = node.as_object() else {
+        return;
+    };
+    if let Some(graph) = obj.get("@graph") {
+        collect_json_ld_node(graph, pl_name, tracks, seen, library_dir);
+    }
+    let ty = obj
+        .get("@type")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if (ty.contains("playlist") || ty.contains("album")) && pl_name.is_empty() {
+        if let Some(n) = obj.get("name").and_then(|x| x.as_str()) {
+            let tr = n.trim();
+            if !tr.is_empty() {
+                *pl_name = tr.to_string();
+            }
+        }
+    }
+    let album_artist = json_ld_artist_name(node);
+    if let Some(list) = obj
+        .get("track")
+        .or_else(|| obj.get("tracks"))
+        .and_then(|x| x.as_array())
+    {
+        for item in list {
+            let inner = item.get("item").unwrap_or(item);
+            let title = inner
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let mut artist = json_ld_artist_name(inner);
+            if artist.is_empty() {
+                artist = album_artist.clone();
+            }
+            let dur = inner
+                .get("duration")
+                .and_then(|x| {
+                    x.as_str()
+                        .map(parse_iso8601_duration_secs)
+                        .or_else(|| x.as_f64().map(|n| n as f32))
+                })
+                .unwrap_or(0.0);
+            let key = (artist.to_lowercase(), title.to_lowercase());
+            if seen.insert(key) {
+                tracks.push(make_import_track(
+                    tracks.len(),
+                    title,
+                    artist,
+                    dur,
+                    String::new(),
+                    library_dir,
+                ));
+            }
+        }
+    } else if ty.contains("musicrecording") {
+        let title = obj
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !title.is_empty() {
+            if pl_name.is_empty() {
+                *pl_name = title.clone();
+            }
+            let dur = obj
+                .get("duration")
+                .and_then(|x| {
+                    x.as_str()
+                        .map(parse_iso8601_duration_secs)
+                        .or_else(|| x.as_f64().map(|n| n as f32))
+                })
+                .unwrap_or(0.0);
+            let key = (album_artist.to_lowercase(), title.to_lowercase());
+            if seen.insert(key) {
+                tracks.push(make_import_track(
+                    tracks.len(),
+                    title,
+                    album_artist,
+                    dur,
+                    String::new(),
+                    library_dir,
+                ));
+            }
+        }
+    }
+}
+
+fn parse_json_ld_tracks(
+    blocks: &[serde_json::Value],
+    platform: ImportPlatform,
+    default_name: &str,
+    library_dir: &Path,
+) -> Option<ImportPlaylist> {
+    let mut pl_name = String::new();
+    let mut tracks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for b in blocks {
+        collect_json_ld_node(b, &mut pl_name, &mut tracks, &mut seen, library_dir);
+    }
+    if tracks.is_empty() {
+        return None;
+    }
+    if pl_name.is_empty() {
+        pl_name = default_name.to_string();
+    }
+    Some(ImportPlaylist {
+        platform,
+        name: pl_name,
+        tracks,
+    })
+}
+
+fn extract_query_param(url: &str, key: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case(key) && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_apple_numeric_id(url: &str) -> Option<(bool, String)> {
+    if let Some(i_param) = extract_query_param(url, "i") {
+        let digits: String = i_param.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some((true, digits));
+        }
+    }
+    let path_only = url.split('?').next().unwrap_or(url).split('#').next().unwrap_or(url);
+    let last_seg = path_only.trim_end_matches('/').rsplit('/').next()?;
+    let digits: String = last_seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 4 && digits.len() == last_seg.len() {
+        let is_song = url.to_ascii_lowercase().contains("/song/");
+        Some((is_song, digits))
+    } else {
+        None
+    }
+}
+
+fn collect_apple_server_tracks(
+    v: &serde_json::Value,
+    pl_name: &mut String,
+    tracks: &mut Vec<ImportTrack>,
+    seen: &mut std::collections::HashSet<(String, String)>,
+    library_dir: &Path,
+) {
+    match v {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_apple_server_tracks(item, pl_name, tracks, seen, library_dir);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            if pl_name.is_empty() {
+                if let Some(seo) = obj.get("seoData").and_then(|s| s.get("title").or_else(|| s.get("name"))).and_then(|x| x.as_str()) {
+                    if !seo.trim().is_empty() {
+                        *pl_name = seo.trim().to_string();
+                    }
+                }
+            }
+            if let Some(attrs) = obj.get("attributes").and_then(|a| a.as_object()) {
+                let kind = obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                let name = attrs.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
+                let artist = attrs.get("artistName").and_then(|n| n.as_str()).unwrap_or("").trim();
+                let dur = attrs
+                    .get("durationInMillis")
+                    .and_then(|d| d.as_f64())
+                    .map(|ms| (ms / 1000.0) as f32)
+                    .unwrap_or(0.0);
+                if !name.is_empty() && !artist.is_empty() && (kind == "songs" || kind == "library-songs" || attrs.contains_key("durationInMillis")) {
+                    let key = (artist.to_lowercase(), name.to_lowercase());
+                    if seen.insert(key) {
+                        tracks.push(make_import_track(
+                            tracks.len(),
+                            name.to_string(),
+                            artist.to_string(),
+                            dur,
+                            String::new(),
+                            library_dir,
+                        ));
+                    }
+                }
+            }
+            let title_opt = obj.get("title").and_then(|x| x.as_str()).map(|s| s.trim());
+            let artist_opt = obj
+                .get("artistName")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim())
+                .or_else(|| {
+                    obj.get("subtitleLinks")
+                        .and_then(|x| x.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|item| item.get("title"))
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.trim())
+                });
+            if let (Some(title), Some(artist)) = (title_opt, artist_opt) {
+                if !title.is_empty() && !artist.is_empty() && (obj.contains_key("duration") || obj.contains_key("trackNumber") || obj.contains_key("contentDescriptor")) {
+                    let dur = obj
+                        .get("duration")
+                        .and_then(|x| x.as_f64())
+                        .map(|d| if d > 2000.0 { (d / 1000.0) as f32 } else { d as f32 })
+                        .unwrap_or(0.0);
+                    let key = (artist.to_lowercase(), title.to_lowercase());
+                    if seen.insert(key) {
+                        tracks.push(make_import_track(
+                            tracks.len(),
+                            title.to_string(),
+                            artist.to_string(),
+                            dur,
+                            String::new(),
+                            library_dir,
+                        ));
+                    }
+                }
+            }
+            for val in obj.values() {
+                collect_apple_server_tracks(val, pl_name, tracks, seen, library_dir);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fetch_apple_music_import(url: &str, library_dir: &Path) -> Result<ImportPlaylist, String> {
+    let en = crate::ui::is_en_global();
+    let low = url.to_ascii_lowercase();
+    if !low.contains("/playlist/") {
+        if let Some((_is_song, id)) = extract_apple_numeric_id(url) {
+            let api_url = format!("https://itunes.apple.com/lookup?id={id}&entity=song&limit=200");
+            if let Ok(resp) = ureq::get(&api_url).timeout(std::time::Duration::from_secs(12)).call() {
+                if let Ok(val) = resp.into_json::<serde_json::Value>() {
+                    if let Some(arr) = val.get("results").and_then(|x| x.as_array()) {
+                        let mut pl_name = String::new();
+                        let mut tracks = Vec::new();
+                        for item in arr {
+                            let wt = item.get("wrapperType").and_then(|x| x.as_str()).unwrap_or("");
+                            if wt == "collection" && pl_name.is_empty() {
+                                if let Some(cn) = item.get("collectionName").and_then(|x| x.as_str()) {
+                                    pl_name = cn.trim().to_string();
+                                }
+                            } else if wt == "track" || item.get("kind").and_then(|x| x.as_str()) == Some("song") {
+                                let title = item
+                                    .get("trackName")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if title.is_empty() {
+                                    continue;
+                                }
+                                let artist = item
+                                    .get("artistName")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                let dur = item
+                                    .get("trackTimeMillis")
+                                    .and_then(|x| x.as_f64())
+                                    .map(|ms| (ms / 1000.0) as f32)
+                                    .unwrap_or(0.0);
+                                tracks.push(make_import_track(
+                                    tracks.len(),
+                                    title,
+                                    artist,
+                                    dur,
+                                    String::new(),
+                                    library_dir,
+                                ));
+                            }
+                        }
+                        if !tracks.is_empty() {
+                            if pl_name.is_empty() {
+                                pl_name = tracks[0].title.clone();
+                            }
+                            return Ok(ImportPlaylist {
+                                platform: ImportPlatform::AppleMusic,
+                                name: pl_name,
+                                tracks,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let html = fetch_html_page(url)?;
+    let blocks = extract_json_ld_blocks(&html);
+    if let Some(pl) = parse_json_ld_tracks(&blocks, ImportPlatform::AppleMusic, "Apple Music", library_dir) {
+        return Ok(pl);
+    }
+
+    if let Some(server_data) = extract_script_json_by_id(&html, "serialized-server-data") {
+        let mut pl_name = String::new();
+        let mut tracks = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        collect_apple_server_tracks(&server_data, &mut pl_name, &mut tracks, &mut seen, library_dir);
+        if !tracks.is_empty() {
+            if pl_name.is_empty() {
+                pl_name = "Apple Music".to_string();
+            }
+            return Ok(ImportPlaylist {
+                platform: ImportPlatform::AppleMusic,
+                name: pl_name,
+                tracks,
+            });
+        }
+    }
+
+    Err(if en {
+        "Could not extract tracks from Apple Music (playlist may be private or region-locked)".to_string()
+    } else {
+        "Не удалось извлечь треки из Apple Music (возможно, плейлист приватный или недоступен)".to_string()
+    })
+}
+
+fn parse_deezer_kind_id(url: &str) -> Option<(&'static str, String)> {
+    for kind in ["playlist", "album", "track"] {
+        let pat = format!("/{kind}/");
+        if let Some(pos) = url.find(&pat) {
+            let rest = &url[pos + pat.len()..];
+            let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !id.is_empty() {
+                return Some((kind, id));
+            }
+        }
+    }
+    None
+}
+
+fn fetch_deezer_import(url: &str, library_dir: &Path) -> Result<ImportPlaylist, String> {
+    let en = crate::ui::is_en_global();
+    let mut resolved = url.to_string();
+    let low = url.to_ascii_lowercase();
+    if low.contains("deezer.page.link") || low.contains("dzr.page.link") {
+        if let Ok(resp) = ureq::get(url)
+            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .timeout(std::time::Duration::from_secs(10))
+            .call()
+        {
+            resolved = resp.get_url().to_string();
+        }
+    }
+    let (kind, id) = parse_deezer_kind_id(&resolved).ok_or_else(|| {
+        if en {
+            "Invalid Deezer link (playlist, album, or track expected)".to_string()
+        } else {
+            "Неверная ссылка Deezer (нужен playlist, album или track)".to_string()
+        }
+    })?;
+    let api_url = format!("https://api.deezer.com/{kind}/{id}");
+    let resp = ureq::get(&api_url)
+        .timeout(std::time::Duration::from_secs(12))
+        .call()
+        .map_err(|e| if en { format!("Deezer network error: {e}") } else { format!("Ошибка сети Deezer: {e}") })?;
+    let val: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| if en { format!("Deezer JSON error: {e}") } else { format!("Ошибка JSON Deezer: {e}") })?;
+    if let Some(err_msg) = val.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
+        return Err(format!("Deezer: {err_msg}"));
+    }
+
+    let mut pl_name = val
+        .get("title")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Deezer")
+        .trim()
+        .to_string();
+    let fallback_artist = val
+        .get("artist")
+        .and_then(|a| a.get("name"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let mut tracks = Vec::new();
+    if kind == "track" {
+        let dur = val.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0) as f32;
+        if !pl_name.is_empty() {
+            tracks.push(make_import_track(
+                0,
+                pl_name.clone(),
+                fallback_artist,
+                dur,
+                String::new(),
+                library_dir,
+            ));
+        }
+    } else {
+        let mut items = val
+            .get("tracks")
+            .and_then(|t| t.get("data"))
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if kind == "playlist" {
+            let nb = val.get("nb_tracks").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+            if items.is_empty() || (nb > items.len() && items.len() < 200) {
+                let tr_url = format!("https://api.deezer.com/playlist/{id}/tracks?limit=200");
+                if let Ok(r2) = ureq::get(&tr_url).timeout(std::time::Duration::from_secs(12)).call() {
+                    if let Ok(v2) = r2.into_json::<serde_json::Value>() {
+                        if let Some(arr2) = v2.get("data").and_then(|d| d.as_array()) {
+                            if arr2.len() > items.len() {
+                                items = arr2.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for item in items {
+            let title = item.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let artist = item
+                .get("artist")
+                .and_then(|a| a.get("name"))
+                .and_then(|x| x.as_str())
+                .unwrap_or(&fallback_artist)
+                .trim()
+                .to_string();
+            let dur = item.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0) as f32;
+            tracks.push(make_import_track(
+                tracks.len(),
+                title,
+                artist,
+                dur,
+                String::new(),
+                library_dir,
+            ));
+        }
+    }
+
+    if tracks.is_empty() {
+        return Err(if en {
+            "No tracks found in this Deezer link".to_string()
+        } else {
+            "По ссылке Deezer не найдено ни одного трека".to_string()
+        });
+    }
+    if pl_name.is_empty() {
+        pl_name = "Deezer".to_string();
+    }
+    Ok(ImportPlaylist {
+        platform: ImportPlatform::Deezer,
+        name: pl_name,
+        tracks,
+    })
+}
+
+fn fetch_tidal_import(url: &str, library_dir: &Path) -> Result<ImportPlaylist, String> {
+    if let Ok(html) = fetch_html_page(url) {
+        let blocks = extract_json_ld_blocks(&html);
+        if let Some(pl) = parse_json_ld_tracks(&blocks, ImportPlatform::Tidal, "Tidal", library_dir) {
+            return Ok(pl);
+        }
+    }
+    for kind in ["playlist", "album", "track"] {
+        let pat = format!("/{kind}/");
+        if let Some(pos) = url.find(&pat) {
+            let rest = &url[pos + pat.len()..];
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            if !id.is_empty() {
+                let embed = format!("https://embed.tidal.com/{kind}s/{id}");
+                if let Ok(html) = fetch_html_page(&embed) {
+                    let blocks = extract_json_ld_blocks(&html);
+                    if let Some(pl) = parse_json_ld_tracks(&blocks, ImportPlatform::Tidal, "Tidal", library_dir) {
+                        return Ok(pl);
+                    }
+                }
+            }
+        }
+    }
+    fetch_ytdlp_import(url, ImportPlatform::Tidal, library_dir)
+}
+
+fn fetch_amazon_music_import(url: &str, library_dir: &Path) -> Result<ImportPlaylist, String> {
+    let en = crate::ui::is_en_global();
+    let html = fetch_html_page(url)?;
+    let blocks = extract_json_ld_blocks(&html);
+    if let Some(pl) = parse_json_ld_tracks(&blocks, ImportPlatform::AmazonMusic, "Amazon Music", library_dir) {
+        return Ok(pl);
+    }
+    Err(if en {
+        "Could not load Amazon Music tracks (playlist may be private or region-locked)".to_string()
+    } else {
+        "Не удалось загрузить треки из Amazon Music (возможно, плейлист приватный или недоступен)".to_string()
     })
 }
 
@@ -905,15 +1589,27 @@ pub fn spawn_fetch_import_playlist(
         let low = trimmed.to_ascii_lowercase();
         let res = if low.contains("spotify.com") {
             fetch_spotify_import(&trimmed, &library_dir)
+        } else if low.contains("music.apple.com") || low.contains("itunes.apple.com") {
+            fetch_apple_music_import(&trimmed, &library_dir)
+        } else if low.contains("deezer.com") || low.contains("deezer.page.link") || low.contains("dzr.page.link") {
+            fetch_deezer_import(&trimmed, &library_dir)
+        } else if low.contains("music.youtube.com") || low.contains("youtube.com") || low.contains("youtu.be") {
+            fetch_ytdlp_import(&trimmed, ImportPlatform::YouTubeMusic, &library_dir)
+        } else if low.contains("tidal.com") {
+            fetch_tidal_import(&trimmed, &library_dir)
+        } else if low.contains("bandcamp.com") {
+            fetch_ytdlp_import(&trimmed, ImportPlatform::Bandcamp, &library_dir)
+        } else if low.contains("music.amazon.") {
+            fetch_amazon_music_import(&trimmed, &library_dir)
         } else if low.contains("soundcloud.com") {
             fetch_ytdlp_import(&trimmed, ImportPlatform::SoundCloud, &library_dir)
         } else if low.contains("music.yandex.") {
             fetch_ytdlp_import(&trimmed, ImportPlatform::YandexMusic, &library_dir)
         } else {
             let msg = if crate::ui::is_en_global() {
-                "Paste a Spotify, SoundCloud, or Yandex Music link"
+                "Paste a link from Apple Music, Spotify, YouTube Music, Deezer, Tidal, SoundCloud, Bandcamp, Amazon Music, or Yandex Music"
             } else {
-                "Вставьте ссылку на Spotify, SoundCloud или Яндекс Музыку"
+                "Вставьте ссылку из Apple Music, Spotify, YouTube Music, Deezer, Tidal, SoundCloud, Bandcamp, Amazon Music или Яндекс Музыки"
             };
             Err(msg.to_string())
         };
