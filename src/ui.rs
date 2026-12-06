@@ -708,6 +708,8 @@ pub(crate) struct AppState {
     pill_compact_big_lyrics: bool,
     #[serde(default)]
     pill_compact_eq_mode: bool,
+    #[serde(default)]
+    pill_eq_cover_color: bool,
     pill_title_intro_secs: f32,
     pill_light_fill: f32,
     pill_light_fill_mode: LightFillMode,
@@ -771,6 +773,7 @@ impl Default for AppState {
             pulse_sharpness: 0.65,
             pill_compact_big_lyrics: true,
             pill_compact_eq_mode: false,
+            pill_eq_cover_color: false,
             pill_title_intro_secs: 3.0,
             pill_light_fill: 0.35,
             pill_light_fill_mode: LightFillMode::Left,
@@ -862,6 +865,7 @@ pub(crate) enum HitAction {
     SetPulseSharpness(f32),
     SetPillCompactBigLyrics(bool),
     SetPillCompactEqMode(bool),
+    SetPillEqCoverColor(bool),
     SetPillTitleIntroSecs(f32),
     SetPillLightFill(f32),
     SetPillLightFillMode(LightFillMode),
@@ -3752,16 +3756,16 @@ impl UiState {
         for i in 0..BANDS {
             let prev = if i > 0 { raw[i - 1] } else { raw[i] };
             let next = if i + 1 < BANDS { raw[i + 1] } else { raw[i] };
-            smoothed_spatial[i] = prev * 0.14 + raw[i] * 0.72 + next * 0.14;
+            smoothed_spatial[i] = prev * 0.08 + raw[i] * 0.84 + next * 0.08;
         }
         let mut spec_alive = false;
-        let atk = 1.0 - (-26.0 * dt).exp();
+        let atk = 1.0 - (-65.0 * dt).exp();
         let dec = if playing {
-            (-8.5 * dt).exp()
+            (-12.5 * dt).exp()
         } else {
-            (-2.6 * dt).exp()
+            (-3.5 * dt).exp()
         };
-        let peak_fall = if playing { 0.50 * dt } else { 0.24 * dt };
+        let peak_fall = if playing { 0.65 * dt } else { 0.28 * dt };
         for i in 0..BANDS {
             let target = smoothed_spatial[i];
             if target > self.spectrum_smooth[i] {
@@ -4193,6 +4197,7 @@ impl UiState {
             || self.studio.drag.is_some()
             || self.studio.saved_flash > 0.01
             || (main_visible && (playing || spec_alive))
+            || (pill_visible && (playing || spec_alive))
             || (eq_preview_vis && self.state.eq_color_mode != EqColorMode::Monochrome);
 
         let want_hi_res = self.anim_running && self.high_fps_needed;
@@ -4546,6 +4551,8 @@ impl UiState {
             bg_fill_vpill_compact: self.state.bg_fill_vpill_compact,
             bg_fill_vpill_expanded: self.state.bg_fill_vpill_expanded,
             dot_ring_color: self.state.pill_dot_ring_color,
+            eq_cover_color: self.state.pill_eq_cover_color,
+            eq_colors: self.cover_eq_colors,
             is_en,
         }
     }
@@ -6428,6 +6435,12 @@ unsafe extern "system" fn window_proc(
                         ui.preview_lyric_swap_t = 0.0;
                         ui.sync_pill_config();
                         save_state(&ui.state);
+                    }
+                    HitAction::SetPillEqCoverColor(v) => {
+                        ui.state.pill_eq_cover_color = v;
+                        save_state(&ui.state);
+                        ui.ensure_anim_timer(true);
+                        InvalidateRect(hwnd, ptr::null(), 0);
                     }
                     HitAction::SetPillTitleIntroSecs(secs) => {
                         if !ui.state.pill_compact_big_lyrics && !ui.state.pill_compact_eq_mode {
@@ -11277,7 +11290,7 @@ fn paint_settings_panel(
     let gap = 12.0;
     let eq_card_h = if ui.state.eq_color_mode == EqColorMode::CustomBrush { 318.0 } else { 270.0 };
     let content_h = match ui.settings_room {
-        SettingsRoom::Pill => rooms_h + gap + 574.0 + gap + 496.0,
+        SettingsRoom::Pill => rooms_h + gap + 612.0 + gap + 496.0,
         SettingsRoom::Dot => rooms_h + gap + 546.0 + gap + 496.0,
         SettingsRoom::Playback => rooms_h + gap + 162.0 + gap + 148.0 + gap + 106.0 + gap + 104.0 + gap + 122.0,
         SettingsRoom::Customization => rooms_h + gap + 330.0 + gap + 286.0 + gap + 174.0 + gap + eq_card_h,
@@ -11360,7 +11373,7 @@ fn paint_settings_panel(
     match ui.settings_room {
         SettingsRoom::Pill => {
             let cp_top = bar_r.bottom + gap + slide_y;
-            let cp = RectF::new(list_r.left + slide_x, cp_top, list_r.right + slide_x, cp_top + 574.0);
+            let cp = RectF::new(list_r.left + slide_x, cp_top, list_r.right + slide_x, cp_top + 612.0);
             let (ct, cb) = ui.tint_card_grad(rgba(24, 24, 30, 0.96 * room_alpha), rgba(14, 14, 18, 0.96 * room_alpha));
             d2d.draw_card(
                 cp,
@@ -11447,8 +11460,42 @@ fn paint_settings_panel(
             if let Some(cb) = b_eq.intersect(list_r) { ui.hit_zones.push((863, cb, HitAction::SetPillCompactEqMode(true))); }
             if let Some(cb) = b_rep.intersect(list_r) { ui.hit_zones.push((860, cb, HitAction::ReplayPreviewIntro)); }
 
+            // 2b. Цвет эквалайзера в пилюле
+            let r2b_y = cp.top + 134.0;
+            let b_eqc_cov = RectF::new(cp.right - 132.0, r2b_y, cp.right - 14.0, r2b_y + 28.0);
+            let b_eqc_mono = RectF::new(cp.right - 252.0, r2b_y, cp.right - 138.0, r2b_y + 28.0);
+            d2d.draw_text(
+                if is_en { "Pill equalizer color" } else { "Цвет эквалайзера в пилюле" },
+                RectF::new(cp.left + 16.0, r2b_y, (b_eqc_mono.left - 8.0).max(cp.left + 140.0), r2b_y + 28.0),
+                FontKind::SemiBold,
+                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
+                HAlign::Left,
+            );
+            let hecm = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 868, b_eqc_mono.contains(mx, my));
+            let hecc = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 869, b_eqc_cov.contains(mx, my));
+            d2d.draw_button_alpha(
+                b_eqc_mono,
+                8.0,
+                hecm,
+                if !ui.state.pill_eq_cover_color { ButtonStyle::Accent } else { ButtonStyle::Default },
+                if is_en { "Monochrome" } else { "Монохром" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            d2d.draw_button_alpha(
+                b_eqc_cov,
+                8.0,
+                hecc,
+                if ui.state.pill_eq_cover_color { ButtonStyle::Accent } else { ButtonStyle::Default },
+                if is_en { "Cover Match" } else { "Под обложку" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            if let Some(cb) = b_eqc_mono.intersect(list_r) { ui.hit_zones.push((868, cb, HitAction::SetPillEqCoverColor(false))); }
+            if let Some(cb) = b_eqc_cov.intersect(list_r) { ui.hit_zones.push((869, cb, HitAction::SetPillEqCoverColor(true))); }
+
             // 3. Показ названия (слайдер + пресеты)
-            let r3_y = cp.top + 136.0;
+            let r3_y = cp.top + 174.0;
             let intro_s = ui.state.pill_title_intro_secs.clamp(1.0, 6.0);
             let intro_lbl = if is_en {
                 format!("Title duration • {:.1} s", intro_s)
@@ -11476,7 +11523,7 @@ fn paint_settings_panel(
                 room_alpha,
             );
             ui.title_intro_slider_rect = isl_rect;
-            let ip_y = cp.top + 164.0;
+            let ip_y = cp.top + 202.0;
             let ip_gap = 8.0;
             let ip_w = ((cp.width() - 32.0 - ip_gap * 3.0) / 4.0).max(66.0);
             let intro_presets = if is_en {
@@ -11494,7 +11541,7 @@ fn paint_settings_panel(
             }
 
             // 4. Smooth Subtitles (плавная смена титров)
-            let r4_y = cp.top + 200.0;
+            let r4_y = cp.top + 238.0;
             d2d.draw_text(if is_en { "Smooth Subtitles (line slide)" } else { "Smooth Subtitles (сдвиг строк)" }, RectF::new(cp.left + 16.0, r4_y, cp.left + 260.0, r4_y + 28.0), FontKind::SemiBold, with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha), HAlign::Left);
             let bs_off = RectF::new(cp.right - 296.0, r4_y, cp.right - 206.0, r4_y + 28.0);
             let bs_up = RectF::new(cp.right - 198.0, r4_y, cp.right - 108.0, r4_y + 28.0);
@@ -11510,7 +11557,7 @@ fn paint_settings_panel(
             if let Some(cb) = bs_dn.intersect(list_r) { ui.hit_zones.push((892, cb, HitAction::SetPillSubtitleDir(1))); }
 
             // 5. Заполнение светом обложки
-            let r5_y = cp.top + 240.0;
+            let r5_y = cp.top + 278.0;
             let lf_val = ui.state.pill_light_fill.clamp(0.0, 1.0);
             let lf_lbl = if is_en {
                 format!("Light fill • {}%", (lf_val * 100.0).round() as i32)
@@ -11538,7 +11585,7 @@ fn paint_settings_panel(
                 room_alpha,
             );
             ui.light_fill_slider_rect = lsl_rect;
-            let lp_y = cp.top + 268.0;
+            let lp_y = cp.top + 306.0;
             let light_presets = if is_en {
                 [(0.0f32, "Edge only"), (0.35, "35%"), (0.65, "65%"), (1.0, "100% light")]
             } else {
@@ -11554,7 +11601,7 @@ fn paint_settings_panel(
             }
 
             // 6. Вариант положения света (6 кнопок в один ряд)
-            let r6_y = cp.top + 304.0;
+            let r6_y = cp.top + 342.0;
             let lm_gap = 6.0;
             let lm_w = ((cp.width() - 32.0 - lm_gap * 5.0) / 6.0).max(60.0);
             let light_modes: [(LightFillMode, &str, u64); 6] = if is_en {
@@ -11586,7 +11633,7 @@ fn paint_settings_panel(
             }
 
             // 7. Длина пилюли (240..500 px)
-            let r7_y = cp.top + 344.0;
+            let r7_y = cp.top + 382.0;
             let cw_val = ui.state.pill_compact_w.clamp(240.0, 500.0);
             let cw_lbl = if is_en {
                 format!("Pill width • {} px", cw_val.round() as i32)
@@ -11614,7 +11661,7 @@ fn paint_settings_panel(
                 room_alpha,
             );
             ui.compact_w_slider_rect = cwsl_rect;
-            let cwp_y = cp.top + 372.0;
+            let cwp_y = cp.top + 410.0;
             let w_presets = if is_en {
                 [(280.0f32, "Comp. 280"), (382.0, "Std. 382"), (440.0, "Wide 440"), (500.0, "Max 500")]
             } else {
@@ -11630,7 +11677,7 @@ fn paint_settings_panel(
             }
 
             // 8. Высота пилюли (42..80 px)
-            let r8_y = cp.top + 408.0;
+            let r8_y = cp.top + 446.0;
             let ch_val = ui.state.pill_compact_h.clamp(42.0, 80.0);
             let ch_lbl = if is_en {
                 format!("Pill height • {} px", ch_val.round() as i32)
@@ -11658,7 +11705,7 @@ fn paint_settings_panel(
                 room_alpha,
             );
             ui.compact_h_slider_rect = chsl_rect;
-            let chp_y = cp.top + 436.0;
+            let chp_y = cp.top + 474.0;
             let h_presets = if is_en {
                 [(44.0f32, "Slim 44"), (52.0, "Std. 52"), (64.0, "Med. 64"), (76.0, "Tall 76")]
             } else {
@@ -11674,7 +11721,7 @@ fn paint_settings_panel(
             }
 
             // 9. Полупрозрачность
-            paint_translucency_block(d2d, ui, cp, cp.top + 474.0, list_r, mx, my, room_alpha);
+            paint_translucency_block(d2d, ui, cp, cp.top + 512.0, list_r, mx, my, room_alpha);
 
             // Живой предпросмотр Пилюли
             paint_settings_preview_card(d2d, ui, cp.bottom + gap, list_r, false, mx, my, room_alpha);

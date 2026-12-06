@@ -251,6 +251,8 @@ pub struct PillSnapshot {
     pub bg_fill_vpill_compact: f32,
     pub bg_fill_vpill_expanded: f32,
     pub dot_ring_color: [u8; 3],
+    pub eq_cover_color: bool,
+    pub eq_colors: [[u8; 3]; RADIAL_BARS],
     pub is_en: bool,
 }
 
@@ -282,6 +284,8 @@ impl Default for PillSnapshot {
             bg_fill_vpill_compact: 0.85,
             bg_fill_vpill_expanded: 0.90,
             dot_ring_color: [14, 14, 18],
+            eq_cover_color: false,
+            eq_colors: [[230, 232, 245]; RADIAL_BARS],
             is_en: false,
         }
     }
@@ -994,6 +998,8 @@ impl PillWindow {
             h = h.wrapping_mul(31).wrapping_add((st.snap.bg_fill_pill_expanded * 200.0).round() as u64);
             h = h.wrapping_mul(31).wrapping_add((st.snap.bg_fill_vpill_compact * 200.0).round() as u64);
             h = h.wrapping_mul(31).wrapping_add((st.snap.bg_fill_vpill_expanded * 200.0).round() as u64);
+            h = h.wrapping_mul(31).wrapping_add(st.snap.eq_cover_color as u64);
+            h = h.wrapping_mul(31).wrapping_add(((st.snap.dot_ring_color[0] as u64) << 16) | ((st.snap.dot_ring_color[1] as u64) << 8) | (st.snap.dot_ring_color[2] as u64));
             for b in st.snap.bg_image_path.as_deref().unwrap_or("").as_bytes() {
                 h = h.wrapping_mul(131).wrapping_add(*b as u64);
             }
@@ -1017,6 +1023,7 @@ impl PillWindow {
             || st.active_slider.is_some();
 
         if need_repaint {
+            let min_interval_ms = if spec_active || st.snap.is_playing { 14 } else { 32 };
             let throttle_passive = !fast_moving
                 && !st.force_repaint
                 && bg_sig == st.prev_bg_sig
@@ -1024,7 +1031,7 @@ impl PillWindow {
                 && st.active_slider.is_none()
                 && st.pending_cover.is_none()
                 && st.pending_book_covers.is_empty()
-                && st.last_render.elapsed().as_millis() < 32;
+                && st.last_render.elapsed().as_millis() < min_interval_ms;
             if !throttle_passive {
                 st.force_repaint = false;
                 st.prev_hovered = st.hovered_inside;
@@ -3402,6 +3409,7 @@ fn draw_pill_volume(
 }
 
 fn draw_mini_eq(d2d: &D2DContext, x: f32, cy: f32, snap: &PillSnapshot, op: f32) {
+    const MINI_BAND_IDX: [usize; 5] = [1, 5, 10, 15, 20];
     for i in 0..5 {
         let v = if snap.is_playing {
             snap.bars[i].clamp(0.10, 1.0)
@@ -3410,10 +3418,16 @@ fn draw_mini_eq(d2d: &D2DContext, x: f32, cy: f32, snap: &PillSnapshot, op: f32)
         };
         let bh = (v * 18.0).max(3.5);
         let bx = x + i as f32 * 5.2;
+        let col = if snap.eq_cover_color {
+            let [r, g, b] = snap.eq_colors[MINI_BAND_IDX[i]];
+            lerp_color(rgba(r, g, b, 0.45 * op), rgba(r, g, b, op), v)
+        } else {
+            lerp_color(rgba(180, 180, 195, 0.55 * op), rgba(250, 250, 250, op), v)
+        };
         d2d.fill_round_rect(
             RectF::new(bx, cy - bh * 0.5, bx + 2.8, cy + bh * 0.5),
             1.4,
-            lerp_color(rgba(180, 180, 195, 0.55 * op), rgba(250, 250, 250, op), v),
+            col,
         );
     }
 }
@@ -3431,16 +3445,22 @@ fn draw_wide_pill_eq(d2d: &D2DContext, rect: RectF, snap: &PillSnapshot, op: f32
     for i in 0..n {
         let spec_idx = (i * RADIAL_BARS / n).min(RADIAL_BARS - 1);
         let v = if snap.is_playing {
-            snap.spectrum[spec_idx].clamp(0.08, 1.0)
+            snap.spectrum[spec_idx].clamp(0.06, 1.0)
         } else {
             0.14
         };
         let bh = (v * max_h * (0.35 + 0.65 * swap_e)).max(3.5);
         let bx = rect.left + i as f32 * pitch + (pitch - bar_w) * 0.5;
+        let col = if snap.eq_cover_color {
+            let [r, g, b] = snap.eq_colors[spec_idx];
+            lerp_color(rgba(r, g, b, 0.45 * op), rgba(r, g, b, op), v)
+        } else {
+            lerp_color(rgba(180, 182, 198, 0.55 * op), rgba(252, 252, 255, op), v)
+        };
         d2d.fill_round_rect(
             RectF::new(bx, cy - bh * 0.5, bx + bar_w, cy + bh * 0.5),
             bar_w * 0.5,
-            lerp_color(rgba(180, 182, 198, 0.55 * op), rgba(252, 252, 255, op), v),
+            col,
         );
     }
 }

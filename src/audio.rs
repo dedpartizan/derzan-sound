@@ -15,7 +15,7 @@ const PCM_CHUNK_CAP: usize = 4096;
 
 pub const BANDS: usize = 24;
 pub const WAVEFORM_HZ: f32 = 20.0;
-const FFT_WIN: usize = 256;
+const FFT_WIN: usize = 512;
 
 #[derive(Clone, Default)]
 pub struct WaveformData {
@@ -43,6 +43,7 @@ pub struct AudioShared {
     pub volume_bits: Arc<AtomicU32>,
     pub scrubbing: Arc<AtomicBool>,
     pub spectrum_enabled: Arc<AtomicBool>,
+    pub spectrum_consumed: Arc<AtomicBool>,
     pub waveform: Arc<Mutex<WaveformData>>,
     pub last_error: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -61,6 +62,7 @@ impl AudioShared {
             volume_bits: Arc::new(AtomicU32::new(vol.to_bits())),
             scrubbing: Arc::new(AtomicBool::new(false)),
             spectrum_enabled: Arc::new(AtomicBool::new(true)),
+            spectrum_consumed: Arc::new(AtomicBool::new(true)),
             waveform: Arc::new(Mutex::new(WaveformData::default())),
             last_error: Arc::new(std::sync::Mutex::new(None)),
         }
@@ -78,6 +80,7 @@ impl AudioShared {
         for (i, slot) in self.spectrum.iter().enumerate() {
             out[i] = f32::from_bits(slot.load(Ordering::Relaxed));
         }
+        self.spectrum_consumed.store(true, Ordering::Release);
     }
 
     pub fn snapshot_waveform(&self) -> (u64, Vec<u8>, bool) {
@@ -854,6 +857,7 @@ fn clear_spectrum(shared: &AudioShared) {
     for slot in shared.spectrum.iter() {
         slot.store(0.0f32.to_bits(), Ordering::Relaxed);
     }
+    shared.spectrum_consumed.store(true, Ordering::Release);
 }
 
 /// Zero-allocation 24-полосный логарифмический банк фильтров Goertzel (48 Hz – 13.8 kHz)
@@ -905,7 +909,7 @@ impl<S: Source<Item = f32>> MeterSource<S> {
             gains[b] = 0.85 + 0.65 * t;
         }
 
-        let hop = (sr as usize / 60).max(512);
+        let hop = (sr as usize / 90).max(256);
 
         Self {
             inner,
@@ -959,6 +963,7 @@ impl<S: Source<Item = f32>> MeterSource<S> {
         }
 
         // 24 полосы Goertzel без аллокаций
+        let reset = self.shared.spectrum_consumed.swap(false, Ordering::AcqRel);
         let norm = 2.0 / FFT_WIN as f32;
         for b in 0..BANDS {
             let c = self.coeffs[b];
@@ -973,7 +978,13 @@ impl<S: Source<Item = f32>> MeterSource<S> {
             let mag = (power.sqrt() * norm * self.gains[b]).max(1e-6);
             let db = 20.0 * mag.log10();
             let val = ((db + 50.0) / 48.0).clamp(0.0, 1.0).powf(1.15);
-            self.shared.spectrum[b].store(val.to_bits(), Ordering::Relaxed);
+            let out_val = if reset {
+                val
+            } else {
+                let prev = f32::from_bits(self.shared.spectrum[b].load(Ordering::Relaxed));
+                prev.max(val)
+            };
+            self.shared.spectrum[b].store(out_val.to_bits(), Ordering::Relaxed);
         }
     }
 }
