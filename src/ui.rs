@@ -2307,9 +2307,9 @@ impl UiState {
         self.editing_lyric_idx = Some(insert_idx);
         self.editing_lyric_buf.clear();
         self.editing_lyric_is_new = true;
-        let view_h = self.list_rect.height().max(200.0);
+        let view_h = self.lyrics_view_height();
         let max_ls = self.max_lyric_scroll();
-        self.lyric_scroll_target = (insert_idx as f32 * LYRIC_ROW_H - view_h * 0.42).clamp(-20.0, max_ls);
+        self.lyric_scroll_target = (insert_idx as f32 * LYRIC_ROW_H - view_h * 0.40).clamp(-12.0, max_ls);
         self.lyric_manual_until = Some(Instant::now() + std::time::Duration::from_secs(30));
         self.ensure_anim_timer(true);
     }
@@ -3383,10 +3383,18 @@ impl UiState {
         }
     }
 
+    fn lyrics_view_height(&self) -> f32 {
+        (self.list_rect.height() - 74.0).max(140.0)
+    }
+
     fn max_lyric_scroll(&self) -> f32 {
         let count = self.lyrics_data.as_ref().map(|d| d.lines.len()).unwrap_or(0);
-        let view_h = self.list_rect.height().max(200.0);
-        (count as f32 * LYRIC_ROW_H + 36.0 - view_h).max(0.0)
+        if count == 0 {
+            return 0.0;
+        }
+        let view_h = self.lyrics_view_height();
+        let bottom_pad = (view_h * 0.60).max(140.0);
+        (count as f32 * LYRIC_ROW_H + 24.0 + bottom_pad - view_h).max(0.0)
     }
 
     fn step_animations(&mut self) {
@@ -3582,8 +3590,8 @@ impl UiState {
         let manual_hold = self.lyric_manual_until.map(|t| now < t).unwrap_or(false);
         if !manual_hold {
             if let Some(ai) = self.active_lyric_idx {
-                let view_h = self.list_rect.height().max(200.0);
-                let center_target = (ai as f32 * LYRIC_ROW_H - view_h * 0.42).clamp(-20.0, max_ls);
+                let view_h = self.lyrics_view_height();
+                let center_target = (ai as f32 * LYRIC_ROW_H - view_h * 0.40).clamp(-12.0, max_ls);
                 self.lyric_scroll_target = center_target;
             }
         }
@@ -10755,8 +10763,8 @@ fn paint_lyrics_panel(
                     if hov_w > 0.01 && focus < 0.95 {
                         d2d.fill_round_rect(row_r, 10.0, rgba(255, 255, 255, 0.05 * hov_w * (1.0 - focus) * panel_alpha));
                     }
-                    let fade_dist = (1.0 - dist * 0.14).clamp(0.24, 1.0);
-                    let text_alpha = (fade_dist * (0.52 + 0.48 * focus) + hov_w * 0.25 * (1.0 - focus)).clamp(0.0, 1.0) * panel_alpha;
+                    let fade_dist = (1.0 - dist * 0.10).clamp(0.42, 1.0);
+                    let text_alpha = (fade_dist * (0.58 + 0.42 * focus) + hov_w * 0.25 * (1.0 - focus)).clamp(0.0, 1.0) * panel_alpha;
                     let text_rgb = lerp_color(rgb(218, 218, 228), rgb(255, 255, 255), focus);
                     let text_col = with_alpha_helper(text_rgb, text_alpha);
                     let pad_l = 16.0 + 4.0 * focus;
