@@ -137,6 +137,7 @@ pub struct PillRenderInput<'a> {
     pub compact_w: f32,
     pub compact_h: f32,
     pub compact_big_lyrics: bool,
+    pub compact_eq_mode: bool,
     pub lyric_swap_t: f32,
     pub light_fill: f32,
     pub light_fill_mode: LightFillMode,
@@ -249,6 +250,7 @@ pub struct PillSnapshot {
     pub bg_fill_pill_expanded: f32,
     pub bg_fill_vpill_compact: f32,
     pub bg_fill_vpill_expanded: f32,
+    pub dot_ring_color: [u8; 3],
     pub is_en: bool,
 }
 
@@ -279,6 +281,7 @@ impl Default for PillSnapshot {
             bg_fill_pill_expanded: 0.90,
             bg_fill_vpill_compact: 0.85,
             bg_fill_vpill_expanded: 0.90,
+            dot_ring_color: [14, 14, 18],
             is_en: false,
         }
     }
@@ -304,6 +307,7 @@ pub struct PillState {
     compact_w: f32,
     compact_h: f32,
     compact_big_lyrics: bool,
+    compact_eq_mode: bool,
     title_intro_secs: f32,
     light_fill: f32,
     light_fill_mode: LightFillMode,
@@ -397,6 +401,7 @@ impl PillWindow {
         init_compact_w: f32,
         init_compact_h: f32,
         init_compact_big_lyrics: bool,
+        init_compact_eq_mode: bool,
         init_title_intro_secs: f32,
         init_light_fill: f32,
         init_light_fill_mode: LightFillMode,
@@ -476,6 +481,7 @@ impl PillWindow {
             compact_w: cw,
             compact_h: ch,
             compact_big_lyrics: init_compact_big_lyrics,
+            compact_eq_mode: init_compact_eq_mode,
             title_intro_secs: init_title_intro_secs.clamp(1.0, 6.0),
             light_fill: init_light_fill.clamp(0.0, 1.0),
             light_fill_mode: init_light_fill_mode,
@@ -617,6 +623,7 @@ impl PillWindow {
         compact_w: f32,
         compact_h: f32,
         big_lyrics: bool,
+        eq_mode: bool,
         intro_secs: f32,
         light_fill: f32,
         light_fill_mode: LightFillMode,
@@ -626,15 +633,17 @@ impl PillWindow {
     ) {
         let st = &mut *self.state_ptr;
         let old_big = st.compact_big_lyrics;
+        let old_eq = st.compact_eq_mode;
         st.compact_w = compact_w.clamp(240.0, 500.0);
         st.compact_h = compact_h.clamp(42.0, 80.0);
         st.compact_big_lyrics = big_lyrics;
+        st.compact_eq_mode = eq_mode;
         st.title_intro_secs = intro_secs.clamp(1.0, 6.0);
         st.light_fill = light_fill.clamp(0.0, 1.0);
         st.light_fill_mode = light_fill_mode;
         st.smooth_subtitles = smooth_subtitles;
         st.subtitle_dir = subtitle_dir.min(1);
-        if (!old_big && big_lyrics) || replay_intro {
+        if (!old_big && big_lyrics) || (!old_eq && eq_mode) || replay_intro {
             st.title_intro_elapsed = 0.0;
             st.lyric_swap_t = 0.0;
         }
@@ -796,18 +805,22 @@ impl PillWindow {
             fast_moving = true;
         }
         st.last_compact_active = compact_active;
-        if compact_active && st.compact_big_lyrics {
+        if compact_active && (st.compact_big_lyrics || st.compact_eq_mode) {
             st.title_intro_elapsed = (st.title_intro_elapsed + dt).min(60.0);
             let intro_dur = st.title_intro_secs.clamp(1.0, 6.0);
-            let want_lyrics = !st.snap.subtitle.is_empty() && st.title_intro_elapsed >= intro_dur;
-            let target = if want_lyrics { 1.0 } else { 0.0 };
+            let want_swap = if st.compact_eq_mode {
+                st.title_intro_elapsed >= intro_dur
+            } else {
+                !st.snap.subtitle.is_empty() && st.title_intro_elapsed >= intro_dur
+            };
+            let target = if want_swap { 1.0 } else { 0.0 };
             if (target - st.lyric_swap_t).abs() > 0.002 {
                 st.lyric_swap_t += (target - st.lyric_swap_t) * (1.0 - (-5.5 * dt).exp());
                 fast_moving = true;
             } else {
                 st.lyric_swap_t = target;
             }
-            if !want_lyrics && !st.snap.subtitle.is_empty() && st.title_intro_elapsed < intro_dur {
+            if !want_swap && (st.compact_eq_mode || !st.snap.subtitle.is_empty()) && st.title_intro_elapsed < intro_dur {
                 passive_moving = true;
             }
         } else if st.lyric_swap_t > 0.002 {
@@ -1693,8 +1706,13 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
         };
 
         if dot_op > 0.01 {
+            let dot_frac = if input.snap.dur_secs > 0.1 {
+                (input.snap.pos_secs / input.snap.dur_secs).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             if dot_sz >= 26.0 {
-                let inset = 2.5;
+                let inset = 0.4;
                 let d_sz = (dot_sz - inset * 2.0).max(8.0);
                 let d_rad = d_sz * 0.5;
                 let d_r = RectF::new(
@@ -1713,18 +1731,23 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
                         rgba(250, 250, 252, (if input.snap.is_playing { 0.85 } else { 0.55 }) * dot_op),
                     );
                 }
-                if input.snap.is_playing || input.hovered {
-                    let ring_a = if input.hovered {
-                        0.72
-                    } else {
-                        0.32 + energy * 0.48
-                    };
+                draw_dot_progress_ring(
+                    d2d,
+                    b_cx,
+                    b_cy,
+                    dot_sz * 0.5 - 1.4,
+                    2.8,
+                    dot_frac,
+                    input.snap.dot_ring_color,
+                    dot_op,
+                );
+                if input.hovered {
                     d2d.draw_circle(
                         b_cx,
                         b_cy,
-                        d_sz * 0.5 + 0.5,
-                        rgba(255, 255, 255, ring_a * dot_op),
-                        1.4,
+                        dot_sz * 0.5 - 0.5,
+                        rgba(255, 255, 255, 0.55 * dot_op),
+                        1.2,
                     );
                 }
             } else {
@@ -1735,6 +1758,16 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
                     rgba(168, 168, 182, 0.62 * dot_op)
                 };
                 d2d.fill_circle(b_cx, b_cy, core_r, core_col);
+                draw_dot_progress_ring(
+                    d2d,
+                    b_cx,
+                    b_cy,
+                    (dot_sz * 0.5 - 1.1).max(3.0),
+                    2.1,
+                    dot_frac,
+                    input.snap.dot_ring_color,
+                    dot_op,
+                );
                 if input.hovered {
                     d2d.draw_circle(
                         b_cx,
@@ -1822,6 +1855,7 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
                 input.my,
                 true,
                 input.compact_big_lyrics,
+                input.compact_eq_mode,
                 input.lyric_swap_t,
                 input.smooth_subtitles,
                 input.subtitle_dir,
@@ -1900,6 +1934,7 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
                 input.my,
                 false,
                 input.compact_big_lyrics,
+                input.compact_eq_mode,
                 input.lyric_swap_t,
                 input.smooth_subtitles,
                 input.subtitle_dir,
@@ -2649,6 +2684,7 @@ unsafe fn render_layered_pill(st: &mut PillState) {
             compact_w: st.compact_w,
             compact_h: st.compact_h,
             compact_big_lyrics: st.compact_big_lyrics,
+            compact_eq_mode: st.compact_eq_mode,
             lyric_swap_t: st.lyric_swap_t,
             light_fill: st.light_fill,
             light_fill_mode: st.light_fill_mode,
@@ -2729,6 +2765,7 @@ fn render_horizontal_pill(
     my: f32,
     dot_mode: bool,
     compact_big_lyrics: bool,
+    compact_eq_mode: bool,
     lyric_swap_t: f32,
     smooth_subtitles: bool,
     subtitle_dir: u8,
@@ -2768,82 +2805,110 @@ fn render_horizontal_pill(
     };
     let dir_sign = if subtitle_dir == 0 { -1.0_f32 } else { 1.0_f32 };
 
-    if !dot_mode && compact_big_lyrics && e_smooth < 0.45 {
+    if !dot_mode && (compact_big_lyrics || compact_eq_mode) && e_smooth < 0.45 {
         let compact_blend = (1.0 - e_smooth / 0.45).clamp(0.0, 1.0) * content_op;
         let swap = lyric_swap_t.clamp(0.0, 1.0);
         let swap_e = swap * swap * (3.0 - 2.0 * swap);
         let center_top = body.top + 4.0;
         let center_bot = body.bottom - 7.0;
-        let text_clip = RectF::new(text_l - 2.0, center_top, text_r + 2.0, center_bot);
+        let clip_l = if compact_eq_mode { cov_r.right + 8.0 } else { text_l - 2.0 };
+        let clip_r = if compact_eq_mode { body.right - 14.0 } else { text_r + 2.0 };
+        let text_clip = RectF::new(clip_l, center_top, clip_r, center_bot);
         let title_max_pt = ((center_bot - center_top) * 0.44).clamp(13.5, 24.0);
         let lyr_max_pt = ((center_bot - center_top) * 0.40).clamp(12.5, 22.0);
         let slide_dist = ((center_bot - center_top) * 0.55).clamp(14.0, 32.0);
 
         d2d.push_clip(text_clip);
-        if swap_e < 0.99 || snap.subtitle.is_empty() {
-            let t_fade = if snap.subtitle.is_empty() {
-                1.0
-            } else {
-                1.0 - (swap_e * 1.45).clamp(0.0, 1.0)
-            };
-            let t_a = t_fade * compact_blend;
-            if t_a > 0.01 {
-                let t_dy = if snap.subtitle.is_empty() { 0.0 } else { dir_sign * 8.0 * swap_e };
-                d2d.draw_text_fitted(
-                    title_str,
-                    RectF::new(text_l, center_top + t_dy, text_r, center_bot + t_dy),
-                    11.0,
-                    title_max_pt,
-                    true,
-                    with_alpha_helper(COLOR_TEXT, COLOR_TEXT.a * t_a),
-                    HAlign::Left,
-                );
-            }
-        }
-        if swap_e > 0.01 && !snap.subtitle.is_empty() {
-            let l_a_base = ((swap_e - 0.16) / 0.84).clamp(0.0, 1.0) * compact_blend;
-            if smooth_subtitles && slide_e < 0.999 && !prev_subtitle.is_empty() && swap_e > 0.65 {
-                let old_a = (1.0 - slide_e) * l_a_base;
-                let old_dy = dir_sign * slide_dist * slide_e;
-                if old_a > 0.01 {
+        if compact_eq_mode {
+            if swap_e < 0.99 {
+                let t_fade = 1.0 - (swap_e * 1.45).clamp(0.0, 1.0);
+                let t_a = t_fade * compact_blend;
+                if t_a > 0.01 {
+                    let t_dy = dir_sign * 8.0 * swap_e;
                     d2d.draw_text_fitted(
-                        prev_subtitle,
-                        RectF::new(text_l, center_top + old_dy, text_r, center_bot + old_dy),
-                        10.5,
-                        lyr_max_pt,
-                        false,
-                        rgba(240, 242, 250, old_a),
+                        title_str,
+                        RectF::new(text_l, center_top + t_dy, text_r, center_bot + t_dy),
+                        11.0,
+                        title_max_pt,
+                        true,
+                        with_alpha_helper(COLOR_TEXT, COLOR_TEXT.a * t_a),
                         HAlign::Left,
                     );
                 }
-                let new_a = slide_e * l_a_base;
-                let new_dy = -dir_sign * slide_dist * (1.0 - slide_e);
-                if new_a > 0.01 {
+            }
+            if swap_e > 0.01 {
+                let eq_a = ((swap_e - 0.16) / 0.84).clamp(0.0, 1.0) * compact_blend;
+                if eq_a > 0.01 {
+                    let eq_rect = RectF::new(cov_r.right + 14.0, center_top, body.right - 20.0, center_bot);
+                    draw_wide_pill_eq(d2d, eq_rect, snap, eq_a, swap_e);
+                }
+            }
+        } else {
+            if swap_e < 0.99 || snap.subtitle.is_empty() {
+                let t_fade = if snap.subtitle.is_empty() {
+                    1.0
+                } else {
+                    1.0 - (swap_e * 1.45).clamp(0.0, 1.0)
+                };
+                let t_a = t_fade * compact_blend;
+                if t_a > 0.01 {
+                    let t_dy = if snap.subtitle.is_empty() { 0.0 } else { dir_sign * 8.0 * swap_e };
+                    d2d.draw_text_fitted(
+                        title_str,
+                        RectF::new(text_l, center_top + t_dy, text_r, center_bot + t_dy),
+                        11.0,
+                        title_max_pt,
+                        true,
+                        with_alpha_helper(COLOR_TEXT, COLOR_TEXT.a * t_a),
+                        HAlign::Left,
+                    );
+                }
+            }
+            if swap_e > 0.01 && !snap.subtitle.is_empty() {
+                let l_a_base = ((swap_e - 0.16) / 0.84).clamp(0.0, 1.0) * compact_blend;
+                if smooth_subtitles && slide_e < 0.999 && !prev_subtitle.is_empty() && swap_e > 0.65 {
+                    let old_a = (1.0 - slide_e) * l_a_base;
+                    let old_dy = dir_sign * slide_dist * slide_e;
+                    if old_a > 0.01 {
+                        d2d.draw_text_fitted(
+                            prev_subtitle,
+                            RectF::new(text_l, center_top + old_dy, text_r, center_bot + old_dy),
+                            10.5,
+                            lyr_max_pt,
+                            false,
+                            rgba(240, 242, 250, old_a),
+                            HAlign::Left,
+                        );
+                    }
+                    let new_a = slide_e * l_a_base;
+                    let new_dy = -dir_sign * slide_dist * (1.0 - slide_e);
+                    if new_a > 0.01 {
+                        d2d.draw_text_fitted(
+                            &snap.subtitle,
+                            RectF::new(text_l, center_top + new_dy, text_r, center_bot + new_dy),
+                            10.5,
+                            lyr_max_pt,
+                            false,
+                            rgba(252, 252, 255, new_a),
+                            HAlign::Left,
+                        );
+                    }
+                } else if l_a_base > 0.01 {
+                    let l_dy = if smooth_subtitles {
+                        -dir_sign * slide_dist * 0.45 * (1.0 - swap_e)
+                    } else {
+                        6.0 * (1.0 - swap_e)
+                    };
                     d2d.draw_text_fitted(
                         &snap.subtitle,
-                        RectF::new(text_l, center_top + new_dy, text_r, center_bot + new_dy),
+                        RectF::new(text_l, center_top + l_dy, text_r, center_bot + l_dy),
                         10.5,
                         lyr_max_pt,
                         false,
-                        rgba(252, 252, 255, new_a),
+                        rgba(252, 252, 255, l_a_base),
                         HAlign::Left,
                     );
                 }
-            } else if l_a_base > 0.01 {
-                let l_dy = if smooth_subtitles {
-                    -dir_sign * slide_dist * 0.45 * (1.0 - swap_e)
-                } else {
-                    6.0 * (1.0 - swap_e)
-                };
-                d2d.draw_text_fitted(
-                    &snap.subtitle,
-                    RectF::new(text_l, center_top + l_dy, text_r, center_bot + l_dy),
-                    10.5,
-                    lyr_max_pt,
-                    false,
-                    rgba(252, 252, 255, l_a_base),
-                    HAlign::Left,
-                );
             }
         }
         d2d.pop_clip();
@@ -2933,7 +2998,14 @@ fn render_horizontal_pill(
 
     let eq_x = body.right - (46.0 + 10.0 * e_smooth);
     let eq_cy = body.top + (1.0 - e_smooth) * (ph * 0.5) + e_smooth * (ph - 22.0);
-    draw_mini_eq(d2d, eq_x, eq_cy, snap, content_op);
+    let mini_eq_fade = if !dot_mode && compact_eq_mode {
+        1.0 - (1.0 - e_smooth).clamp(0.0, 1.0) * lyric_swap_t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if mini_eq_fade > 0.01 {
+        draw_mini_eq(d2d, eq_x, eq_cy, snap, content_op * mini_eq_fade);
+    }
 
     let frac = if snap.dur_secs > 0.1 {
         (snap.pos_secs / snap.dur_secs).clamp(0.0, 1.0)
@@ -3344,6 +3416,56 @@ fn draw_mini_eq(d2d: &D2DContext, x: f32, cy: f32, snap: &PillSnapshot, op: f32)
             lerp_color(rgba(180, 180, 195, 0.55 * op), rgba(250, 250, 250, op), v),
         );
     }
+}
+
+fn draw_wide_pill_eq(d2d: &D2DContext, rect: RectF, snap: &PillSnapshot, op: f32, swap_e: f32) {
+    let w = rect.width();
+    if w <= 16.0 {
+        return;
+    }
+    let n = ((w / 7.5).floor() as usize).clamp(10, RADIAL_BARS);
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let max_h = (rect.height() - 6.0).clamp(16.0, 46.0);
+    let pitch = w / n as f32;
+    let bar_w = (pitch * 0.54).clamp(2.4, 4.6);
+    for i in 0..n {
+        let spec_idx = (i * RADIAL_BARS / n).min(RADIAL_BARS - 1);
+        let v = if snap.is_playing {
+            snap.spectrum[spec_idx].clamp(0.08, 1.0)
+        } else {
+            0.14
+        };
+        let bh = (v * max_h * (0.35 + 0.65 * swap_e)).max(3.5);
+        let bx = rect.left + i as f32 * pitch + (pitch - bar_w) * 0.5;
+        d2d.fill_round_rect(
+            RectF::new(bx, cy - bh * 0.5, bx + bar_w, cy + bh * 0.5),
+            bar_w * 0.5,
+            lerp_color(rgba(180, 182, 198, 0.55 * op), rgba(252, 252, 255, op), v),
+        );
+    }
+}
+
+fn draw_dot_progress_ring(
+    d2d: &D2DContext,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    width: f32,
+    frac: f32,
+    col: [u8; 3],
+    op: f32,
+) {
+    if frac <= 0.003 || op <= 0.01 || r <= 2.0 {
+        return;
+    }
+    let f = frac.clamp(0.0, 1.0);
+    let segs = ((f * 72.0).ceil() as usize).clamp(2, 72);
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f * (i as f32 / segs as f32);
+        pts.push((cx + a.cos() * r, cy + a.sin() * r));
+    }
+    d2d.draw_polyline(&pts, rgba(col[0], col[1], col[2], 0.96 * op), width);
 }
 
 fn wide(s: &str) -> Vec<u16> {

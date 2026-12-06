@@ -706,6 +706,8 @@ pub(crate) struct AppState {
     pulse_sharp_enabled: bool,
     pulse_sharpness: f32,
     pill_compact_big_lyrics: bool,
+    #[serde(default)]
+    pill_compact_eq_mode: bool,
     pill_title_intro_secs: f32,
     pill_light_fill: f32,
     pill_light_fill_mode: LightFillMode,
@@ -713,6 +715,8 @@ pub(crate) struct AppState {
     pill_subtitle_dir: u8,
     pill_compact_w: f32,
     pill_compact_h: f32,
+    #[serde(default = "default_dot_ring_color")]
+    pill_dot_ring_color: [u8; 3],
     crossfade_secs: f32,
     pub language: AppLanguage,
     pub onboarding_done: bool,
@@ -733,6 +737,10 @@ pub(crate) struct AppState {
     pub eq_color_mode: EqColorMode,
     pub eq_bass_intensity: f32,
     pub eq_custom_colors: Vec<[u8; 3]>,
+}
+
+fn default_dot_ring_color() -> [u8; 3] {
+    [14, 14, 18]
 }
 
 impl Default for AppState {
@@ -762,6 +770,7 @@ impl Default for AppState {
             pulse_sharp_enabled: false,
             pulse_sharpness: 0.65,
             pill_compact_big_lyrics: true,
+            pill_compact_eq_mode: false,
             pill_title_intro_secs: 3.0,
             pill_light_fill: 0.35,
             pill_light_fill_mode: LightFillMode::Left,
@@ -769,6 +778,7 @@ impl Default for AppState {
             pill_subtitle_dir: 0,
             pill_compact_w: 382.0,
             pill_compact_h: 52.0,
+            pill_dot_ring_color: default_dot_ring_color(),
             crossfade_secs: 0.0,
             language: AppLanguage::Ru,
             onboarding_done: false,
@@ -851,6 +861,7 @@ pub(crate) enum HitAction {
     SetPulseSharpEnabled(bool),
     SetPulseSharpness(f32),
     SetPillCompactBigLyrics(bool),
+    SetPillCompactEqMode(bool),
     SetPillTitleIntroSecs(f32),
     SetPillLightFill(f32),
     SetPillLightFillMode(LightFillMode),
@@ -858,6 +869,8 @@ pub(crate) enum HitAction {
     SetPillSubtitleDir(u8),
     SetPillCompactW(f32),
     SetPillCompactH(f32),
+    SetPillDotRingColor([u8; 3]),
+    PickCustomDotRingColor,
     ReplayPreviewIntro,
     TogglePreviewExpand,
     LaunchFloatingPill,
@@ -3857,7 +3870,7 @@ impl UiState {
         let settings_tab_vis = self.right_tab == RightTab::Settings && !self.main_hidden;
         let preview_dot_forced = self.settings_room == SettingsRoom::Dot;
         let preview_compact_active = !preview_dot_forced && !self.state.pill_vertical && !self.preview_expanded;
-        if settings_tab_vis && preview_compact_active && self.state.pill_compact_big_lyrics {
+        if settings_tab_vis && preview_compact_active && (self.state.pill_compact_big_lyrics || self.state.pill_compact_eq_mode) {
             self.preview_title_intro_elapsed = (self.preview_title_intro_elapsed + dt).min(60.0);
             let intro_dur = self.state.pill_title_intro_secs.clamp(1.0, 6.0);
             let want_lyr = self.preview_title_intro_elapsed >= intro_dur;
@@ -4416,6 +4429,7 @@ impl UiState {
                     self.state.pill_compact_w,
                     self.state.pill_compact_h,
                     self.state.pill_compact_big_lyrics,
+                    self.state.pill_compact_eq_mode,
                     self.state.pill_title_intro_secs,
                     self.state.pill_light_fill,
                     self.state.pill_light_fill_mode,
@@ -4531,6 +4545,7 @@ impl UiState {
             bg_fill_pill_expanded: self.state.bg_fill_pill_expanded,
             bg_fill_vpill_compact: self.state.bg_fill_vpill_compact,
             bg_fill_vpill_expanded: self.state.bg_fill_vpill_expanded,
+            dot_ring_color: self.state.pill_dot_ring_color,
             is_en,
         }
     }
@@ -5260,6 +5275,7 @@ unsafe fn run_window() {
         ui_ref.state.pill_compact_w,
         ui_ref.state.pill_compact_h,
         ui_ref.state.pill_compact_big_lyrics,
+        ui_ref.state.pill_compact_eq_mode,
         ui_ref.state.pill_title_intro_secs,
         ui_ref.state.pill_light_fill,
         ui_ref.state.pill_light_fill_mode,
@@ -6397,13 +6413,26 @@ unsafe extern "system" fn window_proc(
                     }
                     HitAction::SetPillCompactBigLyrics(v) => {
                         ui.state.pill_compact_big_lyrics = v;
+                        ui.state.pill_compact_eq_mode = false;
+                        ui.preview_title_intro_elapsed = 0.0;
+                        ui.preview_lyric_swap_t = 0.0;
+                        ui.sync_pill_config();
+                        save_state(&ui.state);
+                    }
+                    HitAction::SetPillCompactEqMode(v) => {
+                        ui.state.pill_compact_eq_mode = v;
+                        if v {
+                            ui.state.pill_compact_big_lyrics = false;
+                        }
                         ui.preview_title_intro_elapsed = 0.0;
                         ui.preview_lyric_swap_t = 0.0;
                         ui.sync_pill_config();
                         save_state(&ui.state);
                     }
                     HitAction::SetPillTitleIntroSecs(secs) => {
-                        ui.state.pill_compact_big_lyrics = true;
+                        if !ui.state.pill_compact_big_lyrics && !ui.state.pill_compact_eq_mode {
+                            ui.state.pill_compact_big_lyrics = true;
+                        }
                         ui.state.pill_title_intro_secs = secs.clamp(1.0, 6.0);
                         ui.preview_title_intro_elapsed = 0.0;
                         ui.preview_lyric_swap_t = 0.0;
@@ -6445,10 +6474,22 @@ unsafe extern "system" fn window_proc(
                         ui.sync_pill_config();
                         save_state(&ui.state);
                     }
+                    HitAction::SetPillDotRingColor(col) => {
+                        ui.state.pill_dot_ring_color = col;
+                        save_state(&ui.state);
+                    }
+                    HitAction::PickCustomDotRingColor => {
+                        if let Some(col) = pick_color_dialog(hwnd, ui.state.pill_dot_ring_color) {
+                            ui.state.pill_dot_ring_color = col;
+                            save_state(&ui.state);
+                        }
+                    }
                     HitAction::ReplayPreviewIntro => {
                         ui.state.pill_vertical = false;
                         ui.preview_expanded = false;
-                        ui.state.pill_compact_big_lyrics = true;
+                        if !ui.state.pill_compact_big_lyrics && !ui.state.pill_compact_eq_mode {
+                            ui.state.pill_compact_big_lyrics = true;
+                        }
                         ui.preview_title_intro_elapsed = 0.0;
                         ui.preview_lyric_swap_t = 0.0;
                         if let Some(pill) = &ui.pill {
@@ -6456,7 +6497,8 @@ unsafe extern "system" fn window_proc(
                                 pill.set_compact_settings(
                                     ui.state.pill_compact_w,
                                     ui.state.pill_compact_h,
-                                    true,
+                                    ui.state.pill_compact_big_lyrics,
+                                    ui.state.pill_compact_eq_mode,
                                     ui.state.pill_title_intro_secs,
                                     ui.state.pill_light_fill,
                                     ui.state.pill_light_fill_mode,
@@ -11123,6 +11165,7 @@ fn paint_settings_preview_card(
             compact_w: ui.state.pill_compact_w,
             compact_h: ui.state.pill_compact_h,
             compact_big_lyrics: ui.state.pill_compact_big_lyrics,
+            compact_eq_mode: ui.state.pill_compact_eq_mode,
             lyric_swap_t: ui.preview_lyric_swap_t,
             light_fill: ui.state.pill_light_fill,
             light_fill_mode: ui.state.pill_light_fill_mode,
@@ -11235,7 +11278,7 @@ fn paint_settings_panel(
     let eq_card_h = if ui.state.eq_color_mode == EqColorMode::CustomBrush { 318.0 } else { 270.0 };
     let content_h = match ui.settings_room {
         SettingsRoom::Pill => rooms_h + gap + 574.0 + gap + 496.0,
-        SettingsRoom::Dot => rooms_h + gap + 494.0 + gap + 496.0,
+        SettingsRoom::Dot => rooms_h + gap + 546.0 + gap + 496.0,
         SettingsRoom::Playback => rooms_h + gap + 162.0 + gap + 148.0 + gap + 106.0 + gap + 104.0 + gap + 122.0,
         SettingsRoom::Customization => rooms_h + gap + 330.0 + gap + 286.0 + gap + 174.0 + gap + eq_card_h,
     };
@@ -11379,18 +11422,29 @@ fn paint_settings_panel(
 
             // 2. Текст + Повтор интро
             let r2_y = cp.top + 96.0;
-            d2d.draw_text(if is_en { "Pill text" } else { "Текст в пилюле" }, RectF::new(cp.left + 16.0, r2_y, cp.left + 190.0, r2_y + 30.0), FontKind::SemiBold, with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha), HAlign::Left);
-            let b_bl_off = RectF::new(cp.right - 394.0, r2_y, cp.right - 300.0, r2_y + 30.0);
-            let b_bl_on = RectF::new(cp.right - 292.0, r2_y, cp.right - 122.0, r2_y + 30.0);
-            let b_rep = RectF::new(cp.right - 114.0, r2_y, cp.right - 14.0, r2_y + 30.0);
+            let b_rep = RectF::new(cp.right - 88.0, r2_y, cp.right - 14.0, r2_y + 30.0);
+            let b_eq = RectF::new(b_rep.left - 104.0, r2_y, b_rep.left - 6.0, r2_y + 30.0);
+            let b_bl_on = RectF::new(b_eq.left - 122.0, r2_y, b_eq.left - 6.0, r2_y + 30.0);
+            let b_bl_off = RectF::new(b_bl_on.left - 84.0, r2_y, b_bl_on.left - 6.0, r2_y + 30.0);
+            d2d.draw_text(
+                if is_en { "Pill text" } else { "Текст в пилюле" },
+                RectF::new(cp.left + 16.0, r2_y, (b_bl_off.left - 8.0).max(cp.left + 120.0), r2_y + 30.0),
+                FontKind::SemiBold,
+                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
+                HAlign::Left,
+            );
+            let intro_active = ui.state.pill_compact_big_lyrics || ui.state.pill_compact_eq_mode;
             let hboff = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 861, b_bl_off.contains(mx, my));
             let hbon = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 862, b_bl_on.contains(mx, my));
+            let heq = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 863, b_eq.contains(mx, my));
             let hrep = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 860, b_rep.contains(mx, my));
-            d2d.draw_button_alpha(b_bl_off, 8.0, hboff, if !ui.state.pill_compact_big_lyrics { ButtonStyle::Accent } else { ButtonStyle::Default }, if is_en { "Standard" } else { "Обычный" }, FontKind::Badge, room_alpha);
-            d2d.draw_button_alpha(b_bl_on, 8.0, hbon, if ui.state.pill_compact_big_lyrics { ButtonStyle::Accent } else { ButtonStyle::Default }, if is_en { "Title → Lyrics" } else { "Название → Титры" }, FontKind::Badge, room_alpha);
+            d2d.draw_button_alpha(b_bl_off, 8.0, hboff, if !intro_active { ButtonStyle::Accent } else { ButtonStyle::Default }, if is_en { "Standard" } else { "Обычный" }, FontKind::Badge, room_alpha);
+            d2d.draw_button_alpha(b_bl_on, 8.0, hbon, if ui.state.pill_compact_big_lyrics && !ui.state.pill_compact_eq_mode { ButtonStyle::Accent } else { ButtonStyle::Default }, if is_en { "Title → Lyrics" } else { "Назв. → Титры" }, FontKind::Badge, room_alpha);
+            d2d.draw_button_alpha(b_eq, 8.0, heq, if ui.state.pill_compact_eq_mode { ButtonStyle::Accent } else { ButtonStyle::Default }, if is_en { "Title → EQ" } else { "Назв. → EQ" }, FontKind::Badge, room_alpha);
             d2d.draw_button_alpha(b_rep, 8.0, hrep, ButtonStyle::SoftActive, if is_en { "↻ Intro" } else { "↻ Интро" }, FontKind::Badge, room_alpha);
             if let Some(cb) = b_bl_off.intersect(list_r) { ui.hit_zones.push((861, cb, HitAction::SetPillCompactBigLyrics(false))); }
             if let Some(cb) = b_bl_on.intersect(list_r) { ui.hit_zones.push((862, cb, HitAction::SetPillCompactBigLyrics(true))); }
+            if let Some(cb) = b_eq.intersect(list_r) { ui.hit_zones.push((863, cb, HitAction::SetPillCompactEqMode(true))); }
             if let Some(cb) = b_rep.intersect(list_r) { ui.hit_zones.push((860, cb, HitAction::ReplayPreviewIntro)); }
 
             // 3. Показ названия (слайдер + пресеты)
@@ -11411,8 +11465,8 @@ fn paint_settings_panel(
                 cp.right - 16.0,
                 r3_y + 12.0,
                 sl_anim[6],
-                rgba(250, 250, 255, if ui.state.pill_compact_big_lyrics { 0.92 } else { 0.42 } * room_alpha),
-                ui.state.pill_compact_big_lyrics,
+                rgba(250, 250, 255, if intro_active { 0.92 } else { 0.42 } * room_alpha),
+                intro_active,
                 ui.dragging_title_intro,
                 &mut ui.hover_slots,
                 ui.last_dt,
@@ -11433,7 +11487,7 @@ fn paint_settings_panel(
             for (ii, (ival, ilabel)) in intro_presets.iter().enumerate() {
                 let ix = cp.left + 16.0 + ii as f32 * (ip_w + ip_gap);
                 let ir = RectF::new(ix, ip_y, ix + ip_w, ip_y + 24.0);
-                let active = ui.state.pill_compact_big_lyrics && (intro_s - *ival).abs() < 0.25;
+                let active = intro_active && (intro_s - *ival).abs() < 0.25;
                 let hi = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 864 + ii as u64, ir.contains(mx, my));
                 d2d.draw_button_alpha(ir, 12.0, hi, if active { ButtonStyle::Accent } else { ButtonStyle::Default }, ilabel, FontKind::Badge, room_alpha);
                 if let Some(cb) = ir.intersect(list_r) { ui.hit_zones.push((864 + ii as u64, cb, HitAction::SetPillTitleIntroSecs(*ival))); }
@@ -11628,7 +11682,7 @@ fn paint_settings_panel(
 
         SettingsRoom::Dot => {
             let cd_top = bar_r.bottom + gap + slide_y;
-            let cd = RectF::new(list_r.left + slide_x, cd_top, list_r.right + slide_x, cd_top + 494.0);
+            let cd = RectF::new(list_r.left + slide_x, cd_top, list_r.right + slide_x, cd_top + 546.0);
             let (ct, cb) = ui.tint_card_grad(rgba(24, 24, 30, 0.96 * room_alpha), rgba(14, 14, 18, 0.96 * room_alpha));
             d2d.draw_card(
                 cd,
@@ -11861,8 +11915,62 @@ fn paint_settings_panel(
             );
             ui.pulse_sharp_slider_rect = shsl_rect;
 
-            // 7. Полупрозрачность
-            paint_translucency_block(d2d, ui, cd, cd.top + 392.0, list_r, mx, my, room_alpha);
+            // 7. Цвет контура прогресса вокруг точки
+            let r8_y = cd.top + 394.0;
+            d2d.draw_text(
+                if is_en { "Progress ring color" } else { "Цвет контура прогресса" },
+                RectF::new(cd.left + 16.0, r8_y, cd.left + 210.0, r8_y + 28.0),
+                FontKind::SemiBold,
+                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
+                HAlign::Left,
+            );
+            let ring_swatches: [[u8; 3]; 7] = [
+                [14, 14, 18],
+                [248, 248, 252],
+                [238, 78, 98],
+                [156, 108, 255],
+                [76, 162, 255],
+                [74, 222, 128],
+                [250, 198, 68],
+            ];
+            let rsw_sz = 24.0;
+            let rsw_gap = 8.0;
+            let rsw_start = cd.left + 216.0;
+            for (rsi, &rcol) in ring_swatches.iter().enumerate() {
+                let rsx = rsw_start + rsi as f32 * (rsw_sz + rsw_gap);
+                let rsr = RectF::new(rsx, r8_y + 2.0, rsx + rsw_sz, r8_y + 2.0 + rsw_sz);
+                let rcx = (rsr.left + rsr.right) * 0.5;
+                let rcy = (rsr.top + rsr.bottom) * 0.5;
+                let active = ui.state.pill_dot_ring_color == rcol;
+                let h_rsw = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8950 + rsi as u64, rsr.contains(mx, my));
+                let r_rad = 10.5 + 1.5 * h_rsw;
+                d2d.fill_circle(rcx, rcy, r_rad, rgba(rcol[0], rcol[1], rcol[2], room_alpha));
+                if active {
+                    d2d.draw_circle(rcx, rcy, r_rad + 2.2, rgba(255, 255, 255, 0.95 * room_alpha), 2.0);
+                } else {
+                    d2d.draw_circle(rcx, rcy, r_rad, rgba(255, 255, 255, (0.25 + 0.35 * h_rsw) * room_alpha), 1.1);
+                }
+                if let Some(cb) = rsr.intersect(list_r) {
+                    ui.hit_zones.push((8950 + rsi as u64, cb, HitAction::SetPillDotRingColor(rcol)));
+                }
+            }
+            let b_pick_ring = RectF::new(cd.right - 104.0, r8_y, cd.right - 16.0, r8_y + 28.0);
+            let h_pr = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8957, b_pick_ring.contains(mx, my));
+            d2d.draw_button_alpha(
+                b_pick_ring,
+                8.0,
+                h_pr,
+                ButtonStyle::Default,
+                if is_en { "Custom…" } else { "Свой…" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            if let Some(cb) = b_pick_ring.intersect(list_r) {
+                ui.hit_zones.push((8957, cb, HitAction::PickCustomDotRingColor));
+            }
+
+            // 8. Полупрозрачность
+            paint_translucency_block(d2d, ui, cd, cd.top + 444.0, list_r, mx, my, room_alpha);
 
             // Живой предпросмотр Точки
             paint_settings_preview_card(d2d, ui, cd.bottom + gap, list_r, true, mx, my, room_alpha);
