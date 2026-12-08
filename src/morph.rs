@@ -1,6 +1,8 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -13,7 +15,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
     RegisterClassExW, SetWindowLongPtrW, ShowWindow, UpdateLayeredWindow, CREATESTRUCTW,
-    GWLP_USERDATA, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY,
+    GWLP_USERDATA, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY,
     WM_ERASEBKGND, WM_NCCREATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -62,10 +65,43 @@ pub struct MorphState {
     pending_cover: Option<(u32, u32, Vec<u8>)>,
     main_bmp: Option<ID2D1Bitmap>,
     pending_main: Option<(u32, u32, Vec<u8>)>,
+    destroyed_flag: Arc<AtomicBool>,
+}
+
+impl Drop for MorphState {
+    fn drop(&mut self) {
+        self.cover_bmp = None;
+        self.main_bmp = None;
+        self.pending_cover = None;
+        self.pending_main = None;
+        if let Some(d2d) = &mut self.d2d {
+            d2d.drop_target();
+        }
+        self.d2d = None;
+        unsafe {
+            free_dib(self);
+        }
+        self.destroyed_flag.store(true, Ordering::Release);
+    }
 }
 
 pub struct MorphOverlay {
     state_ptr: *mut MorphState,
+    destroyed_flag: Arc<AtomicBool>,
+}
+
+impl Drop for MorphOverlay {
+    fn drop(&mut self) {
+        if !self.state_ptr.is_null() && !self.destroyed_flag.load(Ordering::Acquire) {
+            unsafe {
+                let hwnd = (*self.state_ptr).hwnd;
+                if !hwnd.is_null() {
+                    DestroyWindow(hwnd);
+                }
+            }
+        }
+        self.state_ptr = ptr::null_mut();
+    }
 }
 
 impl MorphOverlay {
@@ -90,6 +126,7 @@ impl MorphOverlay {
         };
         RegisterClassExW(&wc);
 
+        let destroyed_flag = Arc::new(AtomicBool::new(false));
         let st = Box::new(MorphState {
             hwnd: ptr::null_mut(),
             d2d: None,
@@ -109,6 +146,7 @@ impl MorphOverlay {
             pending_cover: None,
             main_bmp: None,
             pending_main: None,
+            destroyed_flag: destroyed_flag.clone(),
         });
         let ptr = Box::into_raw(st);
 
@@ -127,14 +165,34 @@ impl MorphOverlay {
             ptr as *mut _,
         );
         if hwnd.is_null() {
-            drop(Box::from_raw(ptr));
+            if !destroyed_flag.load(Ordering::Acquire) {
+                drop(Box::from_raw(ptr));
+            }
             return None;
         }
-        Some(Self { state_ptr: ptr })
+        Some(Self {
+            state_ptr: ptr,
+            destroyed_flag,
+        })
     }
 
     pub unsafe fn is_active(&self) -> bool {
         (*self.state_ptr).active
+    }
+
+    pub unsafe fn cancel(&self) {
+        let hwnd = {
+            let st = &mut *self.state_ptr;
+            st.active = false;
+            st.finishing = false;
+            st.params = None;
+            st.pending_cover = None;
+            st.pending_main = None;
+            st.hwnd
+        };
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_HIDE);
+        }
     }
 
     pub unsafe fn start(
@@ -145,20 +203,34 @@ impl MorphOverlay {
     ) {
         let st = &mut *self.state_ptr;
         let pad = 28.0;
-        let sx = GetSystemMetrics(SM_CXSCREEN) as f32;
-        let sy = GetSystemMetrics(SM_CYSCREEN) as f32;
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let (v_left, v_top, v_right, v_bottom) = if vw > 0 && vh > 0 {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f32;
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f32;
+            (vx, vy, vx + vw as f32, vy + vh as f32)
+        } else {
+            (
+                0.0,
+                0.0,
+                GetSystemMetrics(SM_CXSCREEN) as f32,
+                GetSystemMetrics(SM_CYSCREEN) as f32,
+            )
+        };
 
-        let u_left = (params.start_rect.left.min(params.end_rect.left) - pad).max(0.0);
-        let u_top = (params.start_rect.top.min(params.end_rect.top) - pad).max(0.0);
-        let u_right = (params.start_rect.right.max(params.end_rect.right) + pad).min(sx);
-        let u_bottom = (params.start_rect.bottom.max(params.end_rect.bottom) + pad).min(sy);
+        let u_left = (params.start_rect.left.min(params.end_rect.left) - pad).max(v_left);
+        let u_top = (params.start_rect.top.min(params.end_rect.top) - pad).max(v_top);
+        let u_right = (params.start_rect.right.max(params.end_rect.right) + pad).min(v_right);
+        let u_bottom = (params.start_rect.bottom.max(params.end_rect.bottom) + pad).min(v_bottom);
 
-        let bw = (u_right - u_left).ceil().max(64.0) as i32;
-        let bh = (u_bottom - u_top).ceil().max(64.0) as i32;
+        let origin_x = u_left.floor() as i32;
+        let origin_y = u_top.floor() as i32;
+        let bw = (u_right.ceil() as i32 - origin_x).max(64);
+        let bh = (u_bottom.ceil() as i32 - origin_y).max(64);
 
         alloc_dib(st, bw, bh);
-        st.origin_x = u_left.floor() as i32;
-        st.origin_y = u_top.floor() as i32;
+        st.origin_x = origin_x;
+        st.origin_y = origin_y;
         st.params = Some(params);
         st.active = true;
         st.t = 0.0;
@@ -169,8 +241,9 @@ impl MorphOverlay {
         st.main_bmp = None;
         st.pending_main = main_snap.map(|(w, h, b)| (w, h, b.to_vec()));
 
+        let hwnd = st.hwnd;
         render_morph(st);
-        ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
     /// Возвращает `(done, should_reveal_target_now)`.
@@ -207,31 +280,53 @@ impl MorphOverlay {
     }
 
     pub unsafe fn stop_and_free(&self) {
-        let st = &mut *self.state_ptr;
-        st.active = false;
-        st.params = None;
-        st.cover_bmp = None;
-        st.pending_cover = None;
-        st.main_bmp = None;
-        st.pending_main = None;
-        ShowWindow(st.hwnd, SW_HIDE);
-        free_dib(st);
+        let hwnd = {
+            let st = &mut *self.state_ptr;
+            st.active = false;
+            st.params = None;
+            st.cover_bmp = None;
+            st.pending_cover = None;
+            st.main_bmp = None;
+            st.pending_main = None;
+            if let Some(d2d) = &mut st.d2d {
+                d2d.drop_target();
+            }
+            free_dib(st);
+            st.hwnd
+        };
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_HIDE);
+        }
     }
 
-    pub unsafe fn destroy(self) {
-        let st = &*self.state_ptr;
-        if !st.hwnd.is_null() {
-            DestroyWindow(st.hwnd);
+    pub unsafe fn destroy(mut self) {
+        if !self.state_ptr.is_null() && !self.destroyed_flag.load(Ordering::Acquire) {
+            let hwnd = (*self.state_ptr).hwnd;
+            if !hwnd.is_null() {
+                DestroyWindow(hwnd);
+            }
         }
+        self.state_ptr = ptr::null_mut();
     }
 }
 
 unsafe fn alloc_dib(st: &mut MorphState, w: i32, h: i32) {
-    if st.buf_w == w && st.buf_h == h && !st.dib.is_null() {
+    if w <= 0 || h <= 0 {
         return;
     }
+    if st.buf_w == w && st.buf_h == h && !st.dib.is_null() && !st.mem_dc.is_null() {
+        return;
+    }
+    if let Some(d2d) = &mut st.d2d {
+        d2d.drop_target();
+    }
+    st.cover_bmp = None;
+    st.main_bmp = None;
     free_dib(st);
     let mem_dc = CreateCompatibleDC(ptr::null_mut());
+    if mem_dc.is_null() {
+        return;
+    }
     let mut bmi: BITMAPINFO = std::mem::zeroed();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = w;
@@ -241,6 +336,10 @@ unsafe fn alloc_dib(st: &mut MorphState, w: i32, h: i32) {
     bmi.bmiHeader.biCompression = BI_RGB;
     let mut bits: *mut core::ffi::c_void = ptr::null_mut();
     let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+    if dib.is_null() {
+        DeleteDC(mem_dc);
+        return;
+    }
     let old_obj = SelectObject(mem_dc, dib as HGDIOBJ);
     st.mem_dc = mem_dc;
     st.dib = dib;
@@ -283,17 +382,12 @@ unsafe extern "system" fn morph_wnd_proc(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let st = &mut *ptr;
     match msg {
         WM_ERASEBKGND => 1,
         WM_DESTROY => {
-            st.cover_bmp = None;
-            st.main_bmp = None;
-            st.pending_main = None;
-            st.d2d = None;
-            free_dib(st);
-            drop(Box::from_raw(ptr));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let boxed = Box::from_raw(ptr);
+            drop(boxed);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -431,7 +525,7 @@ unsafe fn render_morph(st: &mut MorphState) {
                 rgba(156, 156, 168, pill_a),
                 HAlign::Left,
             );
-        } else if bw < 80.0 && bh < 80.0 {
+        } else if bw < 140.0 && bh < 80.0 {
             let cx = (body.left + body.right) * 0.5;
             let cy = (body.top + body.bottom) * 0.5;
             let d = bw.min(bh);
@@ -462,8 +556,13 @@ unsafe fn render_morph(st: &mut MorphState) {
 
     d2d.draw_round_rect(body, radius, rgba(255, 255, 255, 0.14 * op), 1.0);
 
-    let _ = d2d.end_draw();
+    let ok = d2d.end_draw();
     st.d2d = Some(d2d);
+    if !ok {
+        st.cover_bmp = None;
+        st.main_bmp = None;
+        return;
+    }
 
     let dst_pt = POINT { x: st.origin_x, y: st.origin_y };
     let src_pt = POINT { x: 0, y: 0 };

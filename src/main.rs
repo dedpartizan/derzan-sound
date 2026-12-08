@@ -15,7 +15,13 @@ mod updater;
 
 fn main() {
     ui::init_dpi();
-    if ui::check_single_instance() && ui::activate_existing() {
+    if ui::check_single_instance() {
+        for _ in 0..8 {
+            if ui::activate_existing() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
         return;
     }
     ui::run();

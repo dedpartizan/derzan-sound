@@ -52,7 +52,7 @@ No Electron, no WebView2, no Chromium bloat — just a **~3.8 MB single `.exe`**
 ## Download
 
 1. Grab the latest portable executable from [**Releases**](https://github.com/dedpartizan/derzan-sound/releases/latest):  
-   `Derzan-Sound-v1.2.3-win64.exe`
+   `Derzan-Sound-v1.2.4-win64.exe`
 2. Run it anywhere — no installer or runtime dependencies required (Windows 10 / 11 x64).
 3. On first launch, choose **EN** or **RU** and select your local music folder (MP3, FLAC, OGG/Vorbis, WAV supported).
 

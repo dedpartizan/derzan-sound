@@ -4,8 +4,9 @@ use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
@@ -44,7 +45,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IMAGE_ICON,
-    LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+    LR_DEFAULTSIZE, LR_SHARED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
     PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CAPTURECHANGED,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
@@ -78,6 +79,12 @@ extern "system" {
     ) -> u32;
     fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
     fn SetWindowTextW(hwnd: HWND, lp_string: *const u16) -> i32;
+    fn IsWindow(hwnd: HWND) -> i32;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoTaskMemFree(pv: *mut core::ffi::c_void);
 }
 
 #[link(name = "dwmapi")]
@@ -229,11 +236,11 @@ const TRACK_MENU_LYRICS: usize = 2997;
 const TRACK_MENU_DELETE: usize = 2998;
 const GROUP_MENU_NEW: usize = 2999;
 
-const TRAY_CMD_OPEN: usize = 2001;
-const TRAY_CMD_PLAY_PAUSE: usize = 2002;
-const TRAY_CMD_NEXT: usize = 2003;
-const TRAY_CMD_TOGGLE_PILL: usize = 2004;
-const TRAY_CMD_EXIT: usize = 2005;
+const TRAY_CMD_OPEN: usize = 1001;
+const TRAY_CMD_PLAY_PAUSE: usize = 1002;
+const TRAY_CMD_NEXT: usize = 1003;
+const TRAY_CMD_TOGGLE_PILL: usize = 1004;
+const TRAY_CMD_EXIT: usize = 1005;
 
 static OVER_CLICKABLE: AtomicBool = AtomicBool::new(false);
 static OVER_TEXT_INPUT: AtomicBool = AtomicBool::new(false);
@@ -330,6 +337,7 @@ fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> [u8; 3] {
 pub(crate) struct TextCursor {
     pub pos: usize,
     pub anchor: Option<usize>,
+    pub scroll_x: f32,
 }
 
 impl TextCursor {
@@ -493,9 +501,7 @@ impl TextCursor {
         } else {
             self.pos.saturating_sub(1)
         };
-        if !shift {
-            self.anchor = None;
-        } else if self.anchor == Some(self.pos) {
+        if !shift || self.anchor == Some(self.pos) {
             self.anchor = None;
         }
     }
@@ -517,9 +523,7 @@ impl TextCursor {
         } else {
             (self.pos + 1).min(len)
         };
-        if !shift {
-            self.anchor = None;
-        } else if self.anchor == Some(self.pos) {
+        if !shift || self.anchor == Some(self.pos) {
             self.anchor = None;
         }
     }
@@ -607,7 +611,7 @@ impl RightTab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsRoom {
+pub(crate) enum SettingsRoom {
     Pill,
     Dot,
     Playback,
@@ -626,7 +630,7 @@ impl SettingsRoom {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FlowMood {
+pub(crate) enum FlowMood {
     Mix,
     Favorites,
     Forgotten,
@@ -813,16 +817,27 @@ fn state_file_path() -> PathBuf {
     base.join("DerzanSound").join("state.json")
 }
 
+fn parse_state_json(raw: &str) -> Option<AppState> {
+    let mut st = serde_json::from_str::<AppState>(raw).ok()?;
+    if !raw.contains("\"eq_color_mode\"") && st.eq_bass_color {
+        st.eq_color_mode = EqColorMode::Cover;
+    }
+    if st.eq_custom_colors.len() != BANDS {
+        st.eq_custom_colors = default_eq_custom_colors();
+    }
+    Some(st)
+}
+
 fn load_state() -> AppState {
     let p = state_file_path();
     if let Ok(raw) = fs::read_to_string(&p) {
-        if let Ok(mut st) = serde_json::from_str::<AppState>(&raw) {
-            if !raw.contains("\"eq_color_mode\"") && st.eq_bass_color {
-                st.eq_color_mode = EqColorMode::Cover;
-            }
-            if st.eq_custom_colors.len() != BANDS {
-                st.eq_custom_colors = default_eq_custom_colors();
-            }
+        if let Some(st) = parse_state_json(&raw) {
+            return st;
+        }
+    }
+    let bak = p.with_extension("json.bak");
+    if let Ok(raw) = fs::read_to_string(&bak) {
+        if let Some(st) = parse_state_json(&raw) {
             return st;
         }
     }
@@ -834,8 +849,31 @@ fn save_state(st: &AppState) {
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string_pretty(st) {
-        let _ = fs::write(&p, json);
+    let Ok(json) = serde_json::to_string_pretty(st) else {
+        return;
+    };
+    let tmp = p.with_extension("json.tmp");
+    let bak = p.with_extension("json.bak");
+    let wrote = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if wrote.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    if p.exists() {
+        let _ = fs::copy(&p, &bak);
+    }
+    if fs::rename(&tmp, &p).is_err() {
+        let _ = fs::remove_file(&p);
+        if fs::rename(&tmp, &p).is_err() {
+            let _ = fs::write(&p, json.as_bytes());
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -862,7 +900,6 @@ pub(crate) enum HitAction {
     SetDotPulseLevel(f32),
     SetDotPulseStyle(DotPulseStyle),
     SetPulseSharpEnabled(bool),
-    SetPulseSharpness(f32),
     SetPillCompactBigLyrics(bool),
     SetPillCompactEqMode(bool),
     SetPillEqCoverColor(bool),
@@ -892,7 +929,6 @@ pub(crate) enum HitAction {
     RemoveTrackFromGroup(u64, String),
     TrackGroupMenu(usize),
     ToggleLikeCurrent,
-    RetryLyrics,
     FlowToggleActive,
     FlowRebuild,
     FlowSetMood(FlowMood),
@@ -957,6 +993,7 @@ pub(crate) enum HitAction {
     DeleteTrack(usize),
     ConfirmDeleteTrack,
     CancelDeleteTrack,
+    DeleteModalNoop,
     OnboardingSetLang(AppLanguage),
     OnboardingNext,
     OnboardingBack,
@@ -974,7 +1011,6 @@ pub(crate) enum HitAction {
     ResetAppName,
     PickAppAvatar,
     ClearAppAvatar,
-    SetEqBassColor(bool),
     GroupNameBox,
     LyricEditBox,
     SetBgTintSurfaces(bool),
@@ -997,8 +1033,13 @@ pub(crate) enum HitAction {
     InstallUpdate,
 }
 
+enum FeedbackThumb {
+    Pending,
+    Loaded(ID2D1Bitmap),
+    Failed,
+}
+
 struct DeletingTrackAnim {
-    track_idx: usize,
     path: PathBuf,
     progress: f32,
 }
@@ -1016,7 +1057,7 @@ pub(crate) struct HoverSlot {
 }
 
 struct CoverMsg {
-    track_idx: usize,
+    path: PathBuf,
     decoded: Option<(u32, u32, Vec<u8>)>,
 }
 
@@ -1026,7 +1067,7 @@ struct ThumbMsg {
 }
 
 struct LyricsMsg {
-    track_idx: usize,
+    path: PathBuf,
     data: Option<LyricsData>,
 }
 
@@ -1131,6 +1172,7 @@ pub(crate) struct UiState {
     seek_rect: RectF,
     vol_rect: RectF,
     list_rect: RectF,
+    scroll_viewport_rect: RectF,
     scrollbar_thumb_rect: RectF,
 
     rng_seed: u64,
@@ -1151,6 +1193,8 @@ pub(crate) struct UiState {
     tray_icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     main_hidden: bool,
     force_quit: bool,
+    modal_dialog_open: bool,
+    ui_destroyed_flag: Arc<AtomicBool>,
 
     // Настройки мини-плеера и песочница 1:1
     settings_room: SettingsRoom,
@@ -1181,7 +1225,7 @@ pub(crate) struct UiState {
     feedback_body_rect: RectF,
     feedback_focus: u8,
     feedback_photos: Vec<PathBuf>,
-    feedback_thumbs: Vec<Option<ID2D1Bitmap>>,
+    feedback_thumbs: Vec<FeedbackThumb>,
     feedback_include_sysinfo: bool,
     feedback_status: Option<String>,
     update_tx: Sender<updater::UpdateEvent>,
@@ -1224,6 +1268,7 @@ pub(crate) struct UiState {
     custom_bg_loaded_path: Option<String>,
     custom_avatar_bmp: Option<ID2D1Bitmap>,
     custom_avatar_loaded_path: Option<String>,
+    custom_avatar_failed_path: Option<String>,
     studio_mode_anim: f32,
     studio_mode_fade: f32,
     dragging_dot_size: bool,
@@ -1292,6 +1337,8 @@ pub(crate) struct UiState {
     online_search_focused: bool,
     online_search_box_rect: RectF,
     online_search_id: u64,
+    online_latest_search_id: Arc<AtomicU64>,
+    online_preview_req_id: Arc<AtomicU64>,
     online_results: [Vec<online::OnlineTrack>; 3],
     online_loading: [bool; 3],
     online_errors: [Option<String>; 3],
@@ -1320,7 +1367,9 @@ pub(crate) struct UiState {
     import_error: Option<String>,
     import_playlist: Option<online::ImportPlaylist>,
     import_downloading: bool,
-    import_cancel: std::sync::Arc<AtomicBool>,
+    import_list_id: u64,
+    import_batch_id: u64,
+    import_cancel: Arc<AtomicBool>,
     import_scroll: f32,
     import_max_scroll: f32,
     import_list_rect: RectF,
@@ -1336,7 +1385,7 @@ pub(crate) struct UiState {
     studio: studio::StudioState,
 
     // Модалка и «капля» удаления трека
-    delete_confirm_idx: Option<usize>,
+    delete_confirm_path: Option<PathBuf>,
     delete_modal_t: f32,
     deleting_anim: Option<DeletingTrackAnim>,
 
@@ -1425,13 +1474,30 @@ impl UiState {
     }
 
     fn reload_library(&mut self, dir: &Path) {
+        self.audio.stop();
         self.tracks = metadata::scan_directory(dir);
         self.total_bytes = self.tracks.iter().map(|t| t.file_size).sum();
         self.state.library_dir = dir.to_string_lossy().into_owned();
         self.thumb_cache.clear();
         self.thumb_pending.clear();
+        self.book_bgra_cache.clear();
+        self.book_synced_by_idx.clear();
         self.flow_queue.clear();
         self.flow_history.clear();
+        self.context_track_idx = None;
+        self.delete_confirm_path = None;
+        self.deleting_anim = None;
+        self.tap_sync_active = false;
+        self.tap_sync_idx = 0;
+        self.tap_sync_times.clear();
+        self.studio.reset_for_track();
+        self.editing_lyric_idx = None;
+        self.editing_lyric_buf.clear();
+        self.editing_lyric_is_new = false;
+        self.lyric_edit_cur = TextCursor::default();
+        self.pending_seek = None;
+        self.crossfade_triggered = false;
+        self.last_cover_bgra = None;
         self.refilter();
 
         let restored_idx = self
@@ -1453,6 +1519,9 @@ impl UiState {
             self.cover_idx = None;
             self.lyrics_data = None;
             self.lyrics_idx = None;
+            if let Some(pill) = &self.pill {
+                unsafe { pill.set_cover_bgra(0, 0, None); }
+            }
         }
         self.refill_flow_queue();
         save_state(&self.state);
@@ -1782,7 +1851,10 @@ impl UiState {
         };
         self.current_idx = Some(idx);
         self.crossfade_triggered = false;
+        self.pending_seek = None;
         self.book_offset = 1;
+        self.book_scroll_pos = 1.0;
+        self.book_scroll_target = 1.0;
         self.track_text_anim = 0.0;
         self.trimmed_idle = false;
         self.tap_sync_active = false;
@@ -1792,6 +1864,7 @@ impl UiState {
         self.editing_lyric_idx = None;
         self.editing_lyric_buf.clear();
         self.editing_lyric_is_new = false;
+        self.lyric_edit_cur = TextCursor::default();
         if !self.sync_busy {
             self.sync_status.clear();
         }
@@ -1910,7 +1983,13 @@ impl UiState {
                 return gt;
             }
         }
-        self.filtered_indices.clone()
+        if self.filtered_indices.len() > 1 {
+            self.filtered_indices.clone()
+        } else if !self.tracks.is_empty() {
+            (0..self.tracks.len()).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     fn next_track(&mut self, manual: bool) {
@@ -1987,6 +2066,8 @@ impl UiState {
             return;
         }
         if self.audio.shared.position_secs() > 3.5 {
+            self.pending_seek = Some((0.0, Instant::now()));
+            self.crossfade_triggered = false;
             self.audio.seek(0.0);
             return;
         }
@@ -2033,9 +2114,8 @@ impl UiState {
             self.tab_fade = 0.0;
             self.search_focused = false;
             self.app_name_focused = false;
-            self.editing_lyric_idx = None;
-            self.editing_lyric_buf.clear();
-            self.editing_lyric_is_new = false;
+            self.creating_group = false;
+            self.cancel_edit_lyric_line();
             self.online_search_focused = tab == RightTab::Online && !self.online_import_mode;
             self.import_url_focused = tab == RightTab::Online && self.online_import_mode;
             self.scroll_cur = 0.0;
@@ -2053,6 +2133,8 @@ impl UiState {
             return;
         }
         self.online_search_id = self.online_search_id.wrapping_add(1);
+        self.online_latest_search_id
+            .store(self.online_search_id, Ordering::Relaxed);
         self.online_loading = [true, true, true];
         self.online_errors = [None, None, None];
         self.online_results = [Vec::new(), Vec::new(), Vec::new()];
@@ -2066,6 +2148,7 @@ impl UiState {
         online::spawn_search_all(
             q,
             self.online_search_id,
+            self.online_latest_search_id.clone(),
             self.online_tx.clone(),
             self.hwnd as usize,
             WM_APP_ONLINE,
@@ -2168,9 +2251,7 @@ impl UiState {
     }
 
     fn toggle_tap_sync(&mut self) {
-        self.editing_lyric_idx = None;
-        self.editing_lyric_buf.clear();
-        self.editing_lyric_is_new = false;
+        self.cancel_edit_lyric_line();
         if self.tap_sync_active {
             self.tap_sync_active = false;
             return;
@@ -2232,6 +2313,7 @@ impl UiState {
                 has_any = true;
             }
             line.time_secs = *t_opt;
+            line.end_secs = None;
         }
         if has_any {
             ldata.synced = true;
@@ -2260,9 +2342,7 @@ impl UiState {
         let Some(idx) = self.current_idx else { return };
         let Some(t) = self.tracks.get(idx).cloned() else { return };
         self.tap_sync_active = false;
-        self.editing_lyric_idx = None;
-        self.editing_lyric_buf.clear();
-        self.editing_lyric_is_new = false;
+        self.cancel_edit_lyric_line();
         self.sync_busy = true;
         self.sync_status = if self.state.language.is_en() {
             "Starting sync…".to_string()
@@ -2287,9 +2367,7 @@ impl UiState {
         }
         self.tap_sync_active = false;
         self.search_focused = false;
-        self.editing_lyric_idx = None;
-        self.editing_lyric_buf.clear();
-        self.editing_lyric_is_new = false;
+        self.cancel_edit_lyric_line();
 
         let pos = self.audio.shared.position_secs().max(0.0);
         let data = self.lyrics_data.get_or_insert_with(|| LyricsData {
@@ -2323,6 +2401,7 @@ impl UiState {
 
         self.editing_lyric_idx = Some(insert_idx);
         self.editing_lyric_buf.clear();
+        self.lyric_edit_cur = TextCursor::default();
         self.editing_lyric_is_new = true;
         let view_h = self.lyrics_view_height();
         let max_ls = self.max_lyric_scroll();
@@ -2332,6 +2411,7 @@ impl UiState {
     }
 
     fn begin_edit_lyric_line(&mut self, idx: usize) {
+        self.cancel_edit_lyric_line();
         let Some(ref ldata) = self.lyrics_data else { return };
         let Some(line) = ldata.lines.get(idx) else { return };
         self.tap_sync_active = false;
@@ -2341,6 +2421,7 @@ impl UiState {
         self.lyric_edit_cur = TextCursor {
             pos: self.editing_lyric_buf.chars().count(),
             anchor: None,
+            scroll_x: 0.0,
         };
         self.editing_lyric_is_new = false;
         self.lyric_manual_until = Some(Instant::now() + std::time::Duration::from_secs(30));
@@ -2349,10 +2430,10 @@ impl UiState {
 
     fn save_edit_lyric_line(&mut self) {
         let Some(edit_i) = self.editing_lyric_idx.take() else { return };
-        let is_new = self.editing_lyric_is_new;
         self.editing_lyric_is_new = false;
         let text = self.editing_lyric_buf.trim().to_string();
         self.editing_lyric_buf.clear();
+        self.lyric_edit_cur = TextCursor::default();
         self.lyric_manual_until = None;
 
         let Some(cur_idx) = self.current_idx else { return };
@@ -2361,11 +2442,7 @@ impl UiState {
 
         if edit_i < ldata.lines.len() {
             if text.is_empty() {
-                if is_new {
-                    ldata.lines.remove(edit_i);
-                } else {
-                    ldata.lines.remove(edit_i);
-                }
+                ldata.lines.remove(edit_i);
             } else {
                 ldata.lines[edit_i].text = text;
             }
@@ -2414,10 +2491,14 @@ impl UiState {
     }
 
     fn delete_lyric_line(&mut self, idx: usize) {
+        self.tap_sync_active = false;
+        self.tap_sync_idx = 0;
+        self.tap_sync_times.clear();
         if self.editing_lyric_idx == Some(idx) {
             self.editing_lyric_idx = None;
             self.editing_lyric_buf.clear();
             self.editing_lyric_is_new = false;
+            self.lyric_edit_cur = TextCursor::default();
         }
         let Some(cur_idx) = self.current_idx else { return };
         let Some(track_path) = self.tracks.get(cur_idx).map(|t| t.path.clone()) else { return };
@@ -2530,9 +2611,7 @@ impl UiState {
         }
         self.tap_sync_active = false;
         self.search_focused = false;
-        self.editing_lyric_idx = None;
-        self.editing_lyric_buf.clear();
-        self.editing_lyric_is_new = false;
+        self.cancel_edit_lyric_line();
 
         let pos = self.audio.shared.position_secs().max(0.0);
         if let Some(ref ld) = self.lyrics_data {
@@ -2562,6 +2641,7 @@ impl UiState {
         self.studio.selected_idx = Some(insert_idx);
         self.editing_lyric_idx = Some(insert_idx);
         self.editing_lyric_buf.clear();
+        self.lyric_edit_cur = TextCursor::default();
         self.editing_lyric_is_new = true;
         self.ensure_anim_timer(true);
     }
@@ -2765,7 +2845,7 @@ impl UiState {
                 thumb_r.width() * 0.5
             };
             let mw = mm_r.width().max(1.0);
-            let max_scroll = (dur - self.studio.visible_secs() * 0.5).max(0.01);
+            let max_scroll = (dur - self.studio.visible_secs()).max(0.0);
             let frac = ((mx - grab_off - mm_r.left) / (mw - thumb_r.width()).max(1.0)).clamp(0.0, 1.0);
             self.studio.scroll_secs = frac * max_scroll;
             self.studio.drag = Some(studio::StudioDragKind::ScrollMinimap { grab_offset_x: grab_off });
@@ -2869,11 +2949,14 @@ impl UiState {
                     self.studio.find_snap_time(raw_end, pos_now, &peaks, dur);
                 self.studio.snap_guide_secs = guide;
                 let t_start = orig_lines.get(idx).and_then(|l| l.time_secs).unwrap_or(0.0);
-                let next_start = orig_lines[idx + 1..]
+                let next_start = orig_lines
                     .iter()
-                    .filter_map(|l| l.time_secs)
-                    .find(|&t| t > t_start + 0.05)
-                    .unwrap_or(dur);
+                    .enumerate()
+                    .filter(|&(k, _)| k != idx)
+                    .filter_map(|(_, l)| l.time_secs)
+                    .filter(|&t| t > t_start + 0.05)
+                    .fold(f32::INFINITY, f32::min);
+                let next_start = if next_start.is_finite() { next_start } else { dur };
                 let max_end = next_start.max(t_start + 0.35);
                 let clamped = snapped_end.clamp(t_start + 0.25, max_end);
                 if let Some(ref mut ldata) = self.lyrics_data {
@@ -2886,7 +2969,7 @@ impl UiState {
                 let mm_r = self.studio.layout.minimap_r;
                 let thumb_w = self.studio.layout.minimap_thumb_r.width();
                 let mw = mm_r.width().max(1.0);
-                let max_scroll = (dur - self.studio.visible_secs() * 0.5).max(0.01);
+                let max_scroll = (dur - self.studio.visible_secs()).max(0.0);
                 let frac =
                     ((mx - grab_offset_x - mm_r.left) / (mw - thumb_w).max(1.0)).clamp(0.0, 1.0);
                 self.studio.scroll_secs = frac * max_scroll;
@@ -2943,8 +3026,11 @@ impl UiState {
         }
         if self.import_downloading {
             self.import_cancel.store(true, Ordering::Relaxed);
+            self.import_cancel = Arc::new(AtomicBool::new(false));
+            self.import_batch_id = self.import_batch_id.wrapping_add(1);
             self.import_downloading = false;
         }
+        self.import_list_id = self.import_list_id.wrapping_add(1);
         self.import_loading = true;
         self.import_error = None;
         self.import_playlist = None;
@@ -2952,6 +3038,7 @@ impl UiState {
         self.import_max_scroll = 0.0;
         let lib_dir = PathBuf::from(&self.state.library_dir);
         online::spawn_fetch_import_playlist(
+            self.import_list_id,
             url,
             lib_dir,
             self.online_tx.clone(),
@@ -2975,13 +3062,16 @@ impl UiState {
         }) {
             return;
         }
-        self.import_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.import_cancel = cancel.clone();
+        self.import_batch_id = self.import_batch_id.wrapping_add(1);
         self.import_downloading = true;
         let lib_dir = PathBuf::from(&self.state.library_dir);
         online::spawn_import_download(
+            self.import_batch_id,
             list,
             lib_dir,
-            self.import_cancel.clone(),
+            cancel,
             self.online_tx.clone(),
             self.hwnd as usize,
             WM_APP_ONLINE,
@@ -3003,13 +3093,16 @@ impl UiState {
         ) {
             return;
         }
-        self.import_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.import_cancel = cancel.clone();
+        self.import_batch_id = self.import_batch_id.wrapping_add(1);
         self.import_downloading = true;
         let lib_dir = PathBuf::from(&self.state.library_dir);
         online::spawn_import_download(
+            self.import_batch_id,
             vec![tr],
             lib_dir,
-            self.import_cancel.clone(),
+            cancel,
             self.online_tx.clone(),
             self.hwnd as usize,
             WM_APP_ONLINE,
@@ -3018,25 +3111,46 @@ impl UiState {
     }
 
     fn rescan_library_keep_current(&mut self) {
-        let cur_name = self
+        let cur_path = self
             .current_idx
             .and_then(|i| self.tracks.get(i))
-            .map(|t| t.file_name.clone());
+            .map(|t| t.path.clone());
         let dir = PathBuf::from(&self.state.library_dir);
         self.tracks = metadata::scan_directory(&dir);
         self.total_bytes = self.tracks.iter().map(|t| t.file_size).sum();
         self.refilter();
-        self.current_idx = cur_name
-            .and_then(|name| self.tracks.iter().position(|t| t.file_name == name))
-            .or_else(|| if self.tracks.is_empty() { None } else { Some(0) });
-        if self.current_idx.is_some() && self.cover_bmp.is_none() {
+        let new_idx = cur_path
+            .as_ref()
+            .and_then(|p| self.tracks.iter().position(|t| &t.path == p));
+        let same_track = new_idx.is_some();
+        self.current_idx = new_idx.or_else(|| if self.tracks.is_empty() { None } else { Some(0) });
+        if same_track {
+            self.cover_idx = self.current_idx;
+            self.lyrics_idx = self.current_idx;
             if let Some(idx) = self.current_idx {
-                self.cover_idx = None;
-                self.request_cover(idx);
-                self.request_lyrics(idx);
+                if self.cover_bmp.is_none() {
+                    self.cover_idx = None;
+                    self.request_cover(idx);
+                }
             }
+        } else if let Some(idx) = self.current_idx {
+            self.cover_idx = None;
+            self.lyrics_idx = None;
+            self.request_cover(idx);
+            self.request_lyrics(idx);
+        } else {
+            self.cover_idx = None;
+            self.lyrics_idx = None;
+            self.cover_bmp = None;
+            self.prev_cover_bmp = None;
+            self.aura_circle_bmp = None;
+            self.aura_rect_bmp = None;
+            self.lyrics_data = None;
         }
+        self.context_track_idx = None;
+        self.book_synced_by_idx.clear();
         self.flow_queue.clear();
+        self.flow_history.clear();
         self.refill_flow_queue();
         self.sync_book_covers();
         save_state(&self.state);
@@ -3086,43 +3200,61 @@ impl UiState {
     }
 
     unsafe fn delete_track(&mut self, _hwnd: HWND, idx: usize) {
-        if self.deleting_anim.is_some() || idx >= self.tracks.len() {
+        if self.deleting_anim.is_some() {
             return;
         }
-        self.delete_confirm_idx = Some(idx);
+        let Some(path) = self.tracks.get(idx).map(|t| t.path.clone()) else {
+            return;
+        };
+        self.delete_confirm_path = Some(path);
         self.delete_modal_t = 0.0;
         self.search_focused = false;
         self.ensure_anim_timer(true);
     }
 
-    fn start_deleting_track_anim(&mut self, idx: usize) {
-        let Some(t) = self.tracks.get(idx) else {
-            self.delete_confirm_idx = None;
+    fn start_deleting_track_anim(&mut self, path: PathBuf) {
+        self.delete_confirm_path = None;
+        if !self.tracks.iter().any(|t| t.path == path) {
             return;
-        };
-        let path = t.path.clone();
-        self.delete_confirm_idx = None;
+        }
         self.deleting_anim = Some(DeletingTrackAnim {
-            track_idx: idx,
             path,
             progress: 0.0,
         });
         self.ensure_anim_timer(true);
     }
 
-    fn finalize_delete_track(&mut self, idx: usize) {
-        let Some(t) = self.tracks.get(idx).cloned() else { return };
+    fn finalize_delete_track(&mut self, path: &Path) {
+        let Some(idx) = self.tracks.iter().position(|t| t.path == path) else {
+            return;
+        };
+        let t = self.tracks[idx].clone();
 
         let was_cur = self.current_idx == Some(idx);
-        let cur_fname = if !was_cur {
+        let cur_path = if !was_cur {
             self.current_idx
                 .and_then(|c| self.tracks.get(c))
-                .map(|tr| tr.file_name.clone())
+                .map(|tr| tr.path.clone())
         } else {
             None
         };
         if was_cur {
             self.audio.stop();
+        }
+
+        // Сначала реально удаляем аудиофайл с диска; если файл заблокирован и не удалился — ничего не ломаем
+        if t.path.exists() {
+            if fs::remove_file(&t.path).is_err() && t.path.exists() {
+                // Повторная попытка через 40мс после освобождения хендла аудио-потоком
+                thread::sleep(std::time::Duration::from_millis(40));
+                if fs::remove_file(&t.path).is_err() && t.path.exists() {
+                    self.ensure_anim_timer(true);
+                    return;
+                }
+            }
+        }
+
+        if was_cur {
             self.current_idx = None;
             self.cover_bmp = None;
             self.prev_cover_bmp = None;
@@ -3135,6 +3267,14 @@ impl UiState {
             self.active_lyric_idx = None;
             self.lyric_active_anim = -1.0;
             self.lyric_active_vis = 0.0;
+            self.tap_sync_active = false;
+            self.tap_sync_idx = 0;
+            self.tap_sync_times.clear();
+            self.studio.reset_for_track();
+            self.editing_lyric_idx = None;
+            self.editing_lyric_buf.clear();
+            self.editing_lyric_is_new = false;
+            self.lyric_edit_cur = TextCursor::default();
             if let Some(pill) = &self.pill {
                 unsafe {
                     pill.set_cover_bgra(0, 0, None);
@@ -3142,29 +3282,48 @@ impl UiState {
             }
         }
 
-        let _ = fs::remove_file(&t.path);
         lyrics::reset_lyrics_lrc(&t.path);
         self.thumb_cache.remove(&t.path);
+        self.thumb_pending.remove(&t.path);
         self.book_bgra_cache.remove(&t.path);
         self.book_synced_by_idx.clear();
+        self.context_track_idx = None;
         for g in &mut self.state.groups {
             g.tracks.retain(|n| n != &t.file_name);
         }
-        if self.state.last_track.as_deref() == Some(t.file_name.as_str()) {
-            self.state.last_track = cur_fname.clone();
-        }
-        let dir = PathBuf::from(&self.state.library_dir);
-        self.tracks = metadata::scan_directory(&dir);
+        self.state.liked_tracks.retain(|n| n != &t.file_name);
+        self.state.play_counts.remove(&t.file_name);
+        self.state.skip_counts.remove(&t.file_name);
+
+        self.tracks.remove(idx);
         self.total_bytes = self.tracks.iter().map(|tr| tr.file_size).sum();
         self.refilter();
-        self.current_idx = cur_fname
-            .and_then(|name| self.tracks.iter().position(|tr| tr.file_name == name));
-        if self.current_idx.is_none() && was_cur && !self.tracks.is_empty() {
+
+        let new_cur = cur_path
+            .as_ref()
+            .and_then(|cp| self.tracks.iter().position(|tr| &tr.path == cp));
+        if let Some(ci) = new_cur {
+            self.current_idx = Some(ci);
+            self.cover_idx = Some(ci);
+            self.lyrics_idx = Some(ci);
+            if self.state.last_track.as_deref() == Some(t.file_name.as_str()) {
+                self.state.last_track = Some(self.tracks[ci].file_name.clone());
+            }
+        } else if was_cur && !self.tracks.is_empty() {
             let next_pos = idx.min(self.tracks.len() - 1);
             self.current_idx = Some(next_pos);
+            self.state.last_track = Some(self.tracks[next_pos].file_name.clone());
             self.request_cover(next_pos);
             self.request_lyrics(next_pos);
+        } else {
+            self.current_idx = None;
+            self.cover_idx = None;
+            self.lyrics_idx = None;
+            if self.state.last_track.as_deref() == Some(t.file_name.as_str()) {
+                self.state.last_track = None;
+            }
         }
+
         self.flow_queue.clear();
         self.flow_history.clear();
         self.refill_flow_queue();
@@ -3193,6 +3352,7 @@ impl UiState {
             return;
         };
         if let Some(ref local) = track.local_preview {
+            self.online_preview_req_id.fetch_add(1, Ordering::Relaxed);
             self.audio.set_paused(true);
             self.online_playing_uid = Some(track.uid.clone());
             self.preview_audio.set_volume(self.online_preview_vol);
@@ -3207,8 +3367,14 @@ impl UiState {
             t.preview_loading = true;
             t.error = None;
         }
+        let req_id = self
+            .online_preview_req_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         online::spawn_prepare_preview(
             track,
+            req_id,
+            self.online_preview_req_id.clone(),
             self.online_tx.clone(),
             self.hwnd as usize,
             WM_APP_ONLINE,
@@ -3272,7 +3438,18 @@ impl UiState {
                         }
                     }
                 }
-                online::OnlineEvent::CoverLoaded { uid, bgra } => {
+                online::OnlineEvent::CoverLoaded { search_id, uid, bgra } => {
+                    if search_id != self.online_search_id {
+                        continue;
+                    }
+                    let has_target = self
+                        .d2d
+                        .as_ref()
+                        .and_then(|d| d.target.as_ref())
+                        .is_some();
+                    if bgra.is_some() && !has_target {
+                        continue;
+                    }
                     let bmp = bgra.and_then(|(w, h, data)| {
                         self.d2d.as_ref().and_then(|d| d.create_bitmap_bgra(w, h, &data))
                     });
@@ -3282,10 +3459,12 @@ impl UiState {
                     self.online_covers.insert(uid, bmp);
                 }
                 online::OnlineEvent::PreviewReady {
+                    req_id,
                     uid,
                     path,
                     auto_play,
                 } => {
+                    let is_latest = req_id == self.online_preview_req_id.load(Ordering::Relaxed);
                     let dur_hint = self
                         .find_online_track_mut(&uid)
                         .map(|t| t.duration_secs)
@@ -3297,7 +3476,7 @@ impl UiState {
                                 t.local_preview = Some(p.clone());
                                 t.error = None;
                             }
-                            if auto_play {
+                            if auto_play && is_latest {
                                 self.audio.set_paused(true);
                                 self.online_playing_uid = Some(uid);
                                 self.preview_audio.set_volume(self.online_preview_vol);
@@ -3344,7 +3523,10 @@ impl UiState {
                         }
                     }
                 }
-                online::OnlineEvent::ImportListReady { result } => {
+                online::OnlineEvent::ImportListReady { import_id, result } => {
+                    if import_id != self.import_list_id {
+                        continue;
+                    }
                     self.import_loading = false;
                     self.import_scroll = 0.0;
                     match result {
@@ -3359,11 +3541,15 @@ impl UiState {
                     }
                 }
                 online::OnlineEvent::ImportTrackUpdate {
+                    batch_id,
                     idx,
                     status,
                     error,
                     saved_path,
                 } => {
+                    if batch_id != self.import_batch_id {
+                        continue;
+                    }
                     if let Some(ref mut pl) = self.import_playlist {
                         if let Some(tr) = pl.tracks.iter_mut().find(|t| t.idx == idx) {
                             tr.status = status;
@@ -3374,8 +3560,10 @@ impl UiState {
                         need_rescan = true;
                     }
                 }
-                online::OnlineEvent::ImportBatchFinished => {
-                    self.import_downloading = false;
+                online::OnlineEvent::ImportBatchFinished { batch_id } => {
+                    if batch_id == self.import_batch_id {
+                        self.import_downloading = false;
+                    }
                 }
             }
         }
@@ -3420,6 +3608,7 @@ impl UiState {
         }
         if self.audio.shared.track_ended.swap(false, Ordering::Relaxed) {
             if self.state.repeat == RepeatMode::One {
+                self.record_track_outcome(false);
                 if let Some(idx) = self.current_idx {
                     self.play_track(idx);
                 }
@@ -3480,7 +3669,7 @@ impl UiState {
 
         // 2c. Анимация модалки и капли удаления трека
         let mut delete_modal_moving = false;
-        if self.delete_confirm_idx.is_some() && self.delete_modal_t < 1.0 {
+        if self.delete_confirm_path.is_some() && self.delete_modal_t < 1.0 {
             self.delete_modal_t = (self.delete_modal_t + dt * 7.2).min(1.0);
             delete_modal_moving = true;
         }
@@ -3494,7 +3683,7 @@ impl UiState {
             anim.progress += dt / 0.42;
             if anim.progress >= 1.0 {
                 if let Some(done_anim) = self.deleting_anim.take() {
-                    self.finalize_delete_track(done_anim.track_idx);
+                    self.finalize_delete_track(&done_anim.path);
                 }
             }
         }
@@ -3745,9 +3934,21 @@ impl UiState {
             && !self.crossfade_triggered
             && !self.dragging_seek
             && self.hold_seek_dir == 0
+            && self.preview_dragging_slider.is_none()
+            && self.studio.drag.is_none()
+            && !(self.studio.active && self.studio.loop_selected)
         {
+            let can_advance = if self.flow_active || self.state.shuffle || self.state.repeat == RepeatMode::All {
+                self.tracks.len() > 1
+            } else {
+                let list = self.active_playlist_indices();
+                self.current_idx
+                    .and_then(|c| list.iter().position(|&i| i == c))
+                    .map(|p| p + 1 < list.len())
+                    .unwrap_or(false)
+            };
             let cf = self.state.crossfade_secs.clamp(0.5, 10.0);
-            if dur > cf + 3.0 && pos > 1.0 && (dur - pos) <= cf {
+            if can_advance && dur > cf + 3.0 && pos > 1.0 && (dur - pos) <= cf {
                 self.crossfade_triggered = true;
                 self.next_track_with_fade(false, Some(cf));
             }
@@ -4254,16 +4455,17 @@ impl UiState {
         }
     }
 
-    fn begin_seek_hold(&mut self, dir: i8) {
+    fn begin_seek_hold(&mut self, dir: i8) -> bool {
         let dur = self.audio.shared.duration_secs();
         if dur <= 0.1 {
-            return;
+            return false;
         }
         self.hold_seek_dir = dir.signum();
         self.hold_seek_start = Some(Instant::now());
         self.hold_seek_fast = false;
         self.hold_seek_pos = self.audio.shared.position_secs().clamp(0.0, dur);
         self.ensure_anim_timer(true);
+        true
     }
 
     fn end_seek_hold(&mut self) {
@@ -4314,6 +4516,31 @@ impl UiState {
         }
     }
 
+    fn invalidate_d2d_bitmaps(&mut self) {
+        self.cover_bmp = None;
+        self.prev_cover_bmp = None;
+        self.aura_circle_bmp = None;
+        self.aura_rect_bmp = None;
+        self.new_group_avatar_bmp = None;
+        self.custom_bg_bmp = None;
+        self.custom_bg_blur_px = u32::MAX;
+        self.custom_avatar_bmp = None;
+        self.custom_avatar_loaded_path = None;
+        self.custom_avatar_failed_path = None;
+        self.thumb_cache.clear();
+        self.thumb_pending.clear();
+        self.group_avatars.clear();
+        self.online_covers.clear();
+        for th in &mut self.feedback_thumbs {
+            if matches!(th, FeedbackThumb::Loaded(_)) {
+                *th = FeedbackThumb::Pending;
+            }
+        }
+        if let Some(d2d) = &mut self.d2d {
+            d2d.clear_bitmap_brush_cache();
+        }
+    }
+
     fn ensure_custom_bitmaps(&mut self, d2d: &D2DContext) {
         let desired_blur_px = (self.state.bg_blur.clamp(0.0, 1.0) * 28.0).round() as u32;
         if self.custom_bg_loaded_path != self.state.bg_image_path {
@@ -4340,16 +4567,25 @@ impl UiState {
                 self.custom_bg_blur_px = desired_blur_px;
             }
         }
-        if self.custom_avatar_loaded_path != self.state.app_avatar_path
-            || (self.state.app_avatar_path.is_some() && self.custom_avatar_bmp.is_none())
+        let avatar_changed = self.custom_avatar_loaded_path != self.state.app_avatar_path;
+        let avatar_failed = self.state.app_avatar_path.is_some()
+            && self.custom_avatar_failed_path == self.state.app_avatar_path;
+        if avatar_changed
+            || (self.state.app_avatar_path.is_some() && self.custom_avatar_bmp.is_none() && !avatar_failed)
         {
             self.custom_avatar_bmp = None;
             self.custom_avatar_loaded_path = self.state.app_avatar_path.clone();
+            self.custom_avatar_failed_path = None;
             if let Some(ref p_str) = self.state.app_avatar_path {
                 if let Some((w, h, bgra)) =
                     metadata::decode_image_file_rounded_bgra(Path::new(p_str), 96, 18.0)
                 {
                     self.custom_avatar_bmp = d2d.create_bitmap_bgra(w, h, &bgra);
+                    if self.custom_avatar_bmp.is_none() {
+                        self.custom_avatar_failed_path = Some(p_str.clone());
+                    }
+                } else {
+                    self.custom_avatar_failed_path = Some(p_str.clone());
                 }
             }
         }
@@ -4662,23 +4898,41 @@ impl UiState {
 
     fn hide_to_pill(&mut self) {
         save_state(&self.state);
-        unsafe {
-            UpdateWindow(self.hwnd);
-        }
-        let main_r = self.visible_main_rect();
-        self.last_main_rect = Some(main_r);
-        let mut pt0 = POINT { x: 0, y: 0 };
-        let top_inset = unsafe {
-            if ClientToScreen(self.hwnd, &mut pt0) != 0 {
-                (pt0.y as f32 - main_r.top).clamp(24.0, 48.0)
-            } else {
-                self.last_main_top_inset
+        let iconic = unsafe { IsIconic(self.hwnd) != 0 };
+        if !iconic {
+            unsafe {
+                UpdateWindow(self.hwnd);
             }
+        }
+        let main_r = if iconic {
+            self.last_main_rect.unwrap_or_else(|| self.visible_main_rect())
+        } else {
+            let r = self.visible_main_rect();
+            self.last_main_rect = Some(r);
+            r
+        };
+        let mut pt0 = POINT { x: 0, y: 0 };
+        let top_inset = if !iconic {
+            unsafe {
+                if ClientToScreen(self.hwnd, &mut pt0) != 0 {
+                    (pt0.y as f32 - main_r.top).clamp(24.0, 48.0)
+                } else {
+                    self.last_main_top_inset
+                }
+            }
+        } else {
+            self.last_main_top_inset
         };
         self.last_main_top_inset = top_inset;
-        if let Some(snap) = self.capture_main_snapshot(main_r) {
-            self.last_main_snapshot = Some(snap);
+        if !iconic {
+            if let Some(snap) = self.capture_main_snapshot(main_r) {
+                self.last_main_snapshot = Some(snap);
+            }
         }
+        if let Some(morph) = &self.morph {
+            unsafe { morph.cancel(); }
+        }
+        self.morph_pending_dir = None;
         self.main_hidden = true;
         self.thumb_cache.clear();
         self.thumb_pending.clear();
@@ -4729,6 +4983,12 @@ impl UiState {
 
     fn restore_from_tray(&mut self) {
         unsafe {
+            if self.morph_pending_dir == Some(MorphDir::MainToPill) {
+                if let Some(morph) = &self.morph {
+                    morph.cancel();
+                }
+                self.morph_pending_dir = None;
+            }
             let pill_was_vis = self.pill.as_ref().map(|p| p.is_visible()).unwrap_or(false);
             if pill_was_vis {
                 if let (Some(pill), Some(morph)) = (&self.pill, &self.morph) {
@@ -4806,11 +5066,25 @@ unsafe fn run_window() {
     let class_name = wide(CLASS_NAME);
     let title = wide(WINDOW_TITLE);
 
-    let embedded_icon = LoadImageW(instance, 1usize as *const u16, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+    let embedded_icon = LoadImageW(
+        instance,
+        1usize as *const u16,
+        IMAGE_ICON,
+        0,
+        0,
+        LR_DEFAULTSIZE | LR_SHARED,
+    );
     let icon = if !embedded_icon.is_null() {
         embedded_icon
     } else {
-        LoadImageW(instance, 32512usize as *const u16, IMAGE_ICON, 32, 32, 0)
+        LoadImageW(
+            ptr::null_mut(),
+            32512usize as *const u16,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
     };
 
     let cursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
@@ -4886,6 +5160,15 @@ unsafe fn run_window() {
         .or_else(|| if tracks.is_empty() { None } else { Some(0) });
     set_en_global(state.language.is_en());
     let init_onboarding = onboarding::OnboardingState::new(state.onboarding_done, state.language);
+
+    let ui_destroyed_flag = Arc::new(AtomicBool::new(false));
+    let rng_seed = {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        (nanos ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15) | 1
+    };
 
     let mut ui = Box::new(UiState {
         hwnd: ptr::null_mut(),
@@ -4975,8 +5258,9 @@ unsafe fn run_window() {
         seek_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
         vol_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
         list_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+        scroll_viewport_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
         scrollbar_thumb_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
-        rng_seed: 0x9E37_79B9_7F4A_7C15,
+        rng_seed,
         hover_slots: Vec::with_capacity(64),
         hit_zones: Vec::with_capacity(64),
         pill: None,
@@ -4993,6 +5277,8 @@ unsafe fn run_window() {
         tray_icon: icon,
         main_hidden: false,
         force_quit: false,
+        modal_dialog_open: false,
+        ui_destroyed_flag: ui_destroyed_flag.clone(),
         settings_room: init_settings_room,
         settings_room_anim: init_settings_room_anim,
         settings_room_fade: 1.0,
@@ -5064,6 +5350,7 @@ unsafe fn run_window() {
         custom_bg_loaded_path: None,
         custom_avatar_bmp: None,
         custom_avatar_loaded_path: None,
+        custom_avatar_failed_path: None,
         studio_mode_anim: 0.0,
         studio_mode_fade: 1.0,
         dragging_dot_size: false,
@@ -5130,6 +5417,8 @@ unsafe fn run_window() {
         online_search_focused: false,
         online_search_box_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
         online_search_id: 0,
+        online_latest_search_id: Arc::new(AtomicU64::new(0)),
+        online_preview_req_id: Arc::new(AtomicU64::new(0)),
         online_results: [Vec::new(), Vec::new(), Vec::new()],
         online_loading: [false, false, false],
         online_errors: [None, None, None],
@@ -5156,7 +5445,9 @@ unsafe fn run_window() {
         import_error: None,
         import_playlist: None,
         import_downloading: false,
-        import_cancel: std::sync::Arc::new(AtomicBool::new(false)),
+        import_list_id: 0,
+        import_batch_id: 0,
+        import_cancel: Arc::new(AtomicBool::new(false)),
         import_scroll: 0.0,
         import_max_scroll: 0.0,
         import_list_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
@@ -5168,7 +5459,7 @@ unsafe fn run_window() {
         tap_sync_idx: 0,
         tap_sync_times: Vec::new(),
         studio: studio::StudioState::new(),
-        delete_confirm_idx: None,
+        delete_confirm_path: None,
         delete_modal_t: 0.0,
         deleting_anim: None,
         editing_lyric_idx: None,
@@ -5204,7 +5495,9 @@ unsafe fn run_window() {
     );
 
     if hwnd.is_null() {
-        drop(Box::from_raw(ui_ptr));
+        if !ui_destroyed_flag.load(Ordering::Acquire) {
+            drop(Box::from_raw(ui_ptr));
+        }
         return;
     }
 
@@ -5213,15 +5506,17 @@ unsafe fn run_window() {
     thread::Builder::new()
         .name("derzan-cover".into())
         .spawn(move || {
-            while let Ok((mut idx, mut path)) = cover_req_rx.recv() {
-                while let Ok((n_idx, n_path)) = cover_req_rx.try_recv() {
-                    idx = n_idx;
+            while let Ok((_idx, mut path)) = cover_req_rx.recv() {
+                while let Ok((_n_idx, n_path)) = cover_req_rx.try_recv() {
                     path = n_path;
                 }
                 let decoded = metadata::extract_apic_cover(&path)
                     .and_then(|bytes| metadata::decode_cover_bgra(&bytes, 240));
-                let _ = cover_res_tx.send(CoverMsg { track_idx: idx, decoded });
-                PostMessageW(hwnd_cov as HWND, WM_APP_COVER, 0, 0);
+                if cover_res_tx.send(CoverMsg { path, decoded }).is_ok()
+                    && IsWindow(hwnd_cov as HWND) != 0
+                {
+                    PostMessageW(hwnd_cov as HWND, WM_APP_COVER, 0, 0);
+                }
             }
         })
         .ok();
@@ -5234,8 +5529,11 @@ unsafe fn run_window() {
             while let Ok(path) = thumb_req_rx.recv() {
                 let decoded = metadata::extract_apic_cover(&path)
                     .and_then(|bytes| metadata::decode_cover_rounded_bgra(&bytes, 48, 8.0));
-                let _ = thumb_res_tx.send(ThumbMsg { path, decoded });
-                PostMessageW(hwnd_th as HWND, WM_APP_THUMB, 0, 0);
+                if thumb_res_tx.send(ThumbMsg { path, decoded }).is_ok()
+                    && IsWindow(hwnd_th as HWND) != 0
+                {
+                    PostMessageW(hwnd_th as HWND, WM_APP_THUMB, 0, 0);
+                }
             }
         })
         .ok();
@@ -5245,17 +5543,19 @@ unsafe fn run_window() {
     thread::Builder::new()
         .name("derzan-lyrics".into())
         .spawn(move || {
-            while let Ok((mut idx, mut path, mut artist, mut title, mut dur)) = lyrics_req_rx.recv() {
-                while let Ok((ni, np, na, nt, nd)) = lyrics_req_rx.try_recv() {
-                    idx = ni;
+            while let Ok((_idx, mut path, mut artist, mut title, mut dur)) = lyrics_req_rx.recv() {
+                while let Ok((_ni, np, na, nt, nd)) = lyrics_req_rx.try_recv() {
                     path = np;
                     artist = na;
                     title = nt;
                     dur = nd;
                 }
                 let data = lyrics::load_lyrics(&path, &artist, &title, dur);
-                let _ = lyrics_res_tx.send(LyricsMsg { track_idx: idx, data });
-                PostMessageW(hwnd_lyr as HWND, WM_APP_LYRICS, 0, 0);
+                if lyrics_res_tx.send(LyricsMsg { path, data }).is_ok()
+                    && IsWindow(hwnd_lyr as HWND) != 0
+                {
+                    PostMessageW(hwnd_lyr as HWND, WM_APP_LYRICS, 0, 0);
+                }
             }
         })
         .ok();
@@ -5410,8 +5710,14 @@ unsafe extern "system" fn window_proc(
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as u32;
             let h = ((lparam >> 16) & 0xFFFF) as u32;
+            let mut need_invalidate = false;
             if let Some(d2d) = &mut ui.d2d {
-                d2d.resize(w, h);
+                if !d2d.resize(w, h) {
+                    need_invalidate = true;
+                }
+            }
+            if need_invalidate {
+                ui.invalidate_d2d_bitmaps();
             }
             InvalidateRect(hwnd, ptr::null(), 0);
             0
@@ -5678,10 +5984,15 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             if ui.dragging_scroll && ui.max_scroll > 0.0 {
-                let track_h = ui.list_rect.height().max(1.0);
+                let vp = if ui.scroll_viewport_rect.height() > 10.0 {
+                    ui.scroll_viewport_rect
+                } else {
+                    ui.list_rect
+                };
+                let track_h = vp.height().max(1.0);
                 let thumb_h = ui.scrollbar_thumb_rect.height();
                 let movable = (track_h - thumb_h).max(1.0);
-                let frac = ((my as f32 - ui.drag_scroll_offset - ui.list_rect.top) / movable)
+                let frac = ((my as f32 - ui.drag_scroll_offset - vp.top) / movable)
                     .clamp(0.0, 1.0);
                 ui.scroll_target = frac * ui.max_scroll;
                 ui.scroll_cur = ui.scroll_target;
@@ -5715,7 +6026,7 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
 
-            if ui.delete_confirm_idx.is_some() {
+            if ui.delete_confirm_path.is_some() {
                 let mut hit: Option<HitAction> = None;
                 for (_, r, act) in ui.hit_zones.iter().rev() {
                     if r.contains(mx, my) {
@@ -5725,12 +6036,13 @@ unsafe extern "system" fn window_proc(
                 }
                 match hit {
                     Some(HitAction::ConfirmDeleteTrack) => {
-                        if let Some(idx) = ui.delete_confirm_idx.take() {
-                            ui.start_deleting_track_anim(idx);
+                        if let Some(p) = ui.delete_confirm_path.take() {
+                            ui.start_deleting_track_anim(p);
                         }
                     }
+                    Some(HitAction::DeleteModalNoop) => {}
                     _ => {
-                        ui.delete_confirm_idx = None;
+                        ui.delete_confirm_path = None;
                     }
                 }
                 ui.ensure_anim_timer(true);
@@ -6102,95 +6414,99 @@ unsafe extern "system" fn window_proc(
                     return 0;
                 }
 
-                let mut preview_btn_hit = false;
-                let zones = ui.preview_hit_zones.clone();
-                for (r, act) in zones.into_iter().rev() {
-                    if r.contains(mx, my) {
-                        preview_btn_hit = true;
-                        match act {
-                            PillAction::PlayPause => ui.toggle_play_pause(),
-                            PillAction::Prev => ui.prev_track(),
-                            PillAction::Next => ui.next_track(true),
-                            PillAction::ToggleBook => {
-                                ui.preview_book_open = !ui.preview_book_open;
-                                if ui.preview_book_open {
-                                    ui.book_offset = 1;
-                                    ui.book_scroll_pos = 1.0;
-                                    ui.book_scroll_target = 1.0;
+                if matches!(ui.settings_room, SettingsRoom::Pill | SettingsRoom::Dot) {
+                    let mut preview_btn_hit = false;
+                    let zones = ui.preview_hit_zones.clone();
+                    for (r, act) in zones.into_iter().rev() {
+                        if r.contains(mx, my) {
+                            preview_btn_hit = true;
+                            match act {
+                                PillAction::PlayPause => ui.toggle_play_pause(),
+                                PillAction::Prev => ui.prev_track(),
+                                PillAction::Next => ui.next_track(true),
+                                PillAction::ToggleBook => {
+                                    ui.preview_book_open = !ui.preview_book_open;
+                                    if ui.preview_book_open {
+                                        ui.book_offset = 1;
+                                        ui.book_scroll_pos = 1.0;
+                                        ui.book_scroll_target = 1.0;
+                                        ui.sync_book_covers();
+                                    }
+                                }
+                                PillAction::BookPlay(idx) => {
+                                    ui.play_track(idx);
+                                }
+                                PillAction::BookScroll(dir) => {
+                                    let d = if dir < 0 { -1 } else { 1 };
+                                    ui.book_scroll_target = (ui.book_scroll_target + d as f32).clamp(1.0, 5000.0);
                                     ui.sync_book_covers();
                                 }
+                                PillAction::SeekBack => {
+                                    if ui.begin_seek_hold(-1) {
+                                        SetCapture(hwnd);
+                                    }
+                                }
+                                PillAction::SeekFwd => {
+                                    if ui.begin_seek_hold(1) {
+                                        SetCapture(hwnd);
+                                    }
+                                }
+                                PillAction::Rotate => {
+                                    ui.state.pill_vertical = !ui.state.pill_vertical;
+                                    ui.sync_pill_config();
+                                    save_state(&ui.state);
+                                }
+                                PillAction::Restore | PillAction::Hide => {
+                                    ui.preview_expanded = false;
+                                }
+                                PillAction::Seek => {
+                                    ui.audio.set_scrubbing(true);
+                                    ui.preview_dragging_slider = Some(PreviewSlider::Seek);
+                                    SetCapture(hwnd);
+                                    ui.apply_preview_slider(PreviewSlider::Seek, mx, my);
+                                }
+                                PillAction::Volume => {
+                                    ui.preview_dragging_slider = Some(PreviewSlider::Volume);
+                                    SetCapture(hwnd);
+                                    ui.apply_preview_slider(PreviewSlider::Volume, mx, my);
+                                }
                             }
-                            PillAction::BookPlay(idx) => {
-                                ui.play_track(idx);
-                            }
-                            PillAction::BookScroll(dir) => {
-                                let d = if dir < 0 { -1 } else { 1 };
-                                ui.book_scroll_target = (ui.book_scroll_target + d as f32).clamp(1.0, 5000.0);
-                                ui.sync_book_covers();
-                            }
-                            PillAction::SeekBack => {
-                                ui.begin_seek_hold(-1);
-                                SetCapture(hwnd);
-                            }
-                            PillAction::SeekFwd => {
-                                ui.begin_seek_hold(1);
-                                SetCapture(hwnd);
-                            }
-                            PillAction::Rotate => {
-                                ui.state.pill_vertical = !ui.state.pill_vertical;
-                                ui.sync_pill_config();
-                                save_state(&ui.state);
-                            }
-                            PillAction::Restore | PillAction::Hide => {
-                                ui.preview_expanded = false;
-                            }
-                            PillAction::Seek => {
-                                ui.audio.set_scrubbing(true);
-                                ui.preview_dragging_slider = Some(PreviewSlider::Seek);
-                                SetCapture(hwnd);
-                                ui.apply_preview_slider(PreviewSlider::Seek, mx, my);
-                            }
-                            PillAction::Volume => {
-                                ui.preview_dragging_slider = Some(PreviewSlider::Volume);
-                                SetCapture(hwnd);
-                                ui.apply_preview_slider(PreviewSlider::Volume, mx, my);
-                            }
+                            break;
                         }
-                        break;
                     }
-                }
-                if preview_btn_hit {
-                    ui.ensure_anim_timer(true);
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    return 0;
-                }
+                    if preview_btn_hit {
+                        ui.ensure_anim_timer(true);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                        return 0;
+                    }
 
-                let prev_dot_active = ui.settings_room == SettingsRoom::Dot;
-                let pad = if prev_dot_active && !ui.preview_expanded { 6.0 } else { 0.0 };
-                let p_hit = RectF::new(
-                    ui.preview_body_rect.left - pad,
-                    ui.preview_body_rect.top - pad,
-                    ui.preview_body_rect.right + pad,
-                    ui.preview_body_rect.bottom + pad,
-                );
-                if ui.preview_body_rect.width() > 4.0 && p_hit.contains(mx, my) {
-                    if prev_dot_active
-                        && !ui.preview_expanded
-                        && ui.state.pill_dot_double_tap_pause
-                    {
-                        if ui.preview_pending_dot_expand.take().is_some() {
-                            ui.toggle_play_pause();
-                            ui.preview_dot_tap_flash = 1.0;
+                    let prev_dot_active = ui.settings_room == SettingsRoom::Dot;
+                    let pad = if prev_dot_active && !ui.preview_expanded { 6.0 } else { 0.0 };
+                    let p_hit = RectF::new(
+                        ui.preview_body_rect.left - pad,
+                        ui.preview_body_rect.top - pad,
+                        ui.preview_body_rect.right + pad,
+                        ui.preview_body_rect.bottom + pad,
+                    );
+                    if ui.preview_body_rect.width() > 4.0 && p_hit.contains(mx, my) {
+                        if prev_dot_active
+                            && !ui.preview_expanded
+                            && ui.state.pill_dot_double_tap_pause
+                        {
+                            if ui.preview_pending_dot_expand.take().is_some() {
+                                ui.toggle_play_pause();
+                                ui.preview_dot_tap_flash = 1.0;
+                            } else {
+                                ui.preview_pending_dot_expand = Some(Instant::now());
+                            }
                         } else {
-                            ui.preview_pending_dot_expand = Some(Instant::now());
+                            ui.preview_pending_dot_expand = None;
+                            ui.preview_expanded = !ui.preview_expanded;
                         }
-                    } else {
-                        ui.preview_pending_dot_expand = None;
-                        ui.preview_expanded = !ui.preview_expanded;
+                        ui.ensure_anim_timer(true);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                        return 0;
                     }
-                    ui.ensure_anim_timer(true);
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    return 0;
                 }
             }
 
@@ -6201,6 +6517,7 @@ unsafe extern "system" fn window_proc(
                 ui.seek_rect.bottom + 10.0,
             );
             if seek_hit.contains(mx, my) && ui.audio.shared.duration_secs() > 0.1 {
+                ui.audio.set_scrubbing(true);
                 ui.dragging_seek = true;
                 let w = ui.seek_rect.width().max(1.0);
                 ui.drag_seek_frac = ((mx - ui.seek_rect.left) / w).clamp(0.0, 1.0);
@@ -6286,6 +6603,31 @@ unsafe extern "system" fn window_proc(
             ui.import_url_focused = matches!(hit, Some(HitAction::ImportUrlBox))
                 || matches!(hit, Some(HitAction::OnlineModeImport))
                 || matches!(hit, Some(HitAction::ImportPasteUrl));
+            if ui.editing_lyric_idx.is_some()
+                && !matches!(
+                    hit,
+                    Some(
+                        HitAction::LyricEditBox
+                            | HitAction::LyricsSaveEdit
+                            | HitAction::LyricsCancelEdit
+                    )
+                )
+            {
+                ui.cancel_edit_lyric_line();
+            }
+            if ui.creating_group
+                && !matches!(
+                    hit,
+                    Some(
+                        HitAction::GroupNameBox
+                            | HitAction::GroupPickAvatar
+                            | HitAction::GroupConfirmCreate
+                            | HitAction::GroupCancelCreate
+                    )
+                )
+            {
+                ui.creating_group = false;
+            }
 
             let is_dbl_text = if let Some(ref act) = hit {
                 let same = ui.last_text_click.as_ref().is_some_and(|(prev, t)| {
@@ -6306,7 +6648,7 @@ unsafe extern "system" fn window_proc(
                         if is_dbl_text {
                             ui.search_cur.select_all(&ui.search_query);
                         } else if let Some(ref d2d) = ui.d2d {
-                            let rel_x = mx - ui.search_text_rect.left;
+                            let rel_x = mx - ui.search_text_rect.left + ui.search_cur.scroll_x;
                             ui.search_cur.set_from_click_x(d2d, &ui.search_query, FontKind::Regular, rel_x);
                         }
                     }
@@ -6316,7 +6658,13 @@ unsafe extern "system" fn window_proc(
                         ui.refilter();
                     }
                     HitAction::PickFolder => {
-                        if let Some(dir) = pick_folder_dialog(hwnd) {
+                        ui.modal_dialog_open = true;
+                        let picked = pick_folder_dialog(hwnd);
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                            return 0;
+                        }
+                        ui.modal_dialog_open = false;
+                        if let Some(dir) = picked {
                             ui.reload_library(&dir);
                         }
                     }
@@ -6341,6 +6689,7 @@ unsafe extern "system" fn window_proc(
                             }
                             ui.preview_expanded = false;
                             ui.preview_book_open = false;
+                            ui.preview_pending_dot_expand = None;
                             if room == SettingsRoom::Pill {
                                 ui.preview_title_intro_elapsed = 0.0;
                                 ui.preview_lyric_swap_t = 0.0;
@@ -6409,12 +6758,6 @@ unsafe extern "system" fn window_proc(
                     }
                     HitAction::SetPulseSharpEnabled(en) => {
                         ui.state.pulse_sharp_enabled = en;
-                        ui.sync_pill_config();
-                        save_state(&ui.state);
-                    }
-                    HitAction::SetPulseSharpness(sh) => {
-                        ui.state.pulse_sharp_enabled = true;
-                        ui.state.pulse_sharpness = sh.clamp(0.0, 1.0);
                         ui.sync_pill_config();
                         save_state(&ui.state);
                     }
@@ -6492,7 +6835,13 @@ unsafe extern "system" fn window_proc(
                         save_state(&ui.state);
                     }
                     HitAction::PickCustomDotRingColor => {
-                        if let Some(col) = pick_color_dialog(hwnd, ui.state.pill_dot_ring_color) {
+                        ui.modal_dialog_open = true;
+                        let picked = pick_color_dialog(hwnd, ui.state.pill_dot_ring_color);
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                            return 0;
+                        }
+                        ui.modal_dialog_open = false;
+                        if let Some(col) = picked {
                             ui.state.pill_dot_ring_color = col;
                             save_state(&ui.state);
                         }
@@ -6505,6 +6854,7 @@ unsafe extern "system" fn window_proc(
                         }
                         ui.preview_title_intro_elapsed = 0.0;
                         ui.preview_lyric_swap_t = 0.0;
+                        ui.sync_pill_config();
                         if let Some(pill) = &ui.pill {
                             unsafe {
                                 pill.set_compact_settings(
@@ -6543,7 +6893,13 @@ unsafe extern "system" fn window_proc(
                         ui.pending_group_track = None;
                     }
                     HitAction::GroupPickAvatar => {
-                        if let Some(path) = pick_image_dialog(hwnd) {
+                        ui.modal_dialog_open = true;
+                        let picked = pick_image_dialog(hwnd);
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                            return 0;
+                        }
+                        ui.modal_dialog_open = false;
+                        if let Some(path) = picked {
                             ui.new_group_avatar_bmp = metadata::decode_image_file_rounded_bgra(&path, 96, 12.0)
                                 .and_then(|(w, h, b)| ui.d2d.as_ref().and_then(|d| d.create_bitmap_bgra(w, h, &b)));
                             ui.new_group_avatar = Some(path);
@@ -6601,7 +6957,13 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                     HitAction::ChangeGroupAvatar(gid) => {
-                        if let Some(path) = pick_image_dialog(hwnd) {
+                        ui.modal_dialog_open = true;
+                        let picked = pick_image_dialog(hwnd);
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                            return 0;
+                        }
+                        ui.modal_dialog_open = false;
+                        if let Some(path) = picked {
                             ui.set_group_avatar(gid, path);
                         }
                     }
@@ -6625,7 +6987,12 @@ unsafe extern "system" fn window_proc(
                         ui.toggle_track_in_group(gid, &fname);
                     }
                     HitAction::TrackGroupMenu(t_idx) => {
+                        ui.modal_dialog_open = true;
                         show_track_group_menu(hwnd, ui, t_idx);
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                            return 0;
+                        }
+                        ui.modal_dialog_open = false;
                     }
                     HitAction::ToggleLikeCurrent => {
                         if let Some(t) = ui.current_idx.and_then(|i| ui.tracks.get(i)) {
@@ -6640,11 +7007,6 @@ unsafe extern "system" fn window_proc(
                                 ui.flow_queue.clear();
                                 ui.refill_flow_queue();
                             }
-                        }
-                    }
-                    HitAction::RetryLyrics => {
-                        if let Some(idx) = ui.current_idx {
-                            ui.request_lyrics(idx);
                         }
                     }
                     HitAction::FlowToggleActive => {
@@ -6702,12 +7064,14 @@ unsafe extern "system" fn window_proc(
                     HitAction::PlayPause => ui.toggle_play_pause(),
                     HitAction::Next => ui.next_track(true),
                     HitAction::SeekBackHold => {
-                        ui.begin_seek_hold(-1);
-                        SetCapture(hwnd);
+                        if ui.begin_seek_hold(-1) {
+                            SetCapture(hwnd);
+                        }
                     }
                     HitAction::SeekFwdHold => {
-                        ui.begin_seek_hold(1);
-                        SetCapture(hwnd);
+                        if ui.begin_seek_hold(1) {
+                            SetCapture(hwnd);
+                        }
                     }
                     HitAction::ToggleShuffle => {
                         ui.state.shuffle = !ui.state.shuffle;
@@ -6741,8 +7105,15 @@ unsafe extern "system" fn window_proc(
                         ui.play_track(idx);
                     }
                     HitAction::SeekTo(secs) => {
+                        let dur = ui.audio.shared.duration_secs();
+                        let target = if dur > 0.1 { secs.clamp(0.0, dur) } else { secs.max(0.0) };
                         ui.lyric_manual_until = None;
-                        ui.audio.seek(secs);
+                        ui.pending_seek = Some((target, Instant::now()));
+                        ui.crossfade_triggered = false;
+                        if dur > 0.1 {
+                            ui.display_seek_frac = (target / dur).clamp(0.0, 1.0);
+                        }
+                        ui.audio.seek(target);
                         ui.ensure_anim_timer(true);
                     }
                     HitAction::OpenOnlineSearch => {
@@ -6755,7 +7126,7 @@ unsafe extern "system" fn window_proc(
                         if is_dbl_text {
                             ui.online_cur.select_all(&ui.online_query);
                         } else if let Some(ref d2d) = ui.d2d {
-                            let rel_x = mx - ui.online_text_rect.left;
+                            let rel_x = mx - ui.online_text_rect.left + ui.online_cur.scroll_x;
                             ui.online_cur.set_from_click_x(d2d, &ui.online_query, FontKind::Regular, rel_x);
                         }
                     }
@@ -6897,14 +7268,14 @@ unsafe extern "system" fn window_proc(
                         if is_dbl_text {
                             ui.import_cur.select_all(&ui.import_url);
                         } else if let Some(ref d2d) = ui.d2d {
-                            let rel_x = mx - ui.import_text_rect.left;
+                            let rel_x = mx - ui.import_text_rect.left + ui.import_cur.scroll_x;
                             ui.import_cur.set_from_click_x(d2d, &ui.import_url, FontKind::Small, rel_x);
                         }
                     }
                     HitAction::ImportPasteUrl => {
                         if let Some(txt) = read_clipboard_text() {
                             ui.import_url = txt.chars().take(320).collect();
-                            ui.import_cur = TextCursor { pos: ui.import_url.chars().count(), anchor: None };
+                            ui.import_cur = TextCursor { pos: ui.import_url.chars().count(), anchor: None, scroll_x: 0.0 };
                         }
                         ui.import_url_focused = true;
                     }
@@ -6921,6 +7292,8 @@ unsafe extern "system" fn window_proc(
                     }
                     HitAction::ImportStopAll => {
                         ui.import_cancel.store(true, Ordering::Relaxed);
+                        ui.import_cancel = Arc::new(AtomicBool::new(false));
+                        ui.import_batch_id = ui.import_batch_id.wrapping_add(1);
                         ui.import_downloading = false;
                     }
                     HitAction::ImportDownloadOne(idx) => {
@@ -6930,13 +7303,14 @@ unsafe extern "system" fn window_proc(
                         ui.delete_track(hwnd, idx);
                     }
                     HitAction::ConfirmDeleteTrack => {
-                        if let Some(idx) = ui.delete_confirm_idx.take() {
-                            ui.start_deleting_track_anim(idx);
+                        if let Some(p) = ui.delete_confirm_path.take() {
+                            ui.start_deleting_track_anim(p);
                         }
                     }
                     HitAction::CancelDeleteTrack => {
-                        ui.delete_confirm_idx = None;
+                        ui.delete_confirm_path = None;
                     }
+                    HitAction::DeleteModalNoop => {}
                     HitAction::SetAppLanguage(lang) => {
                         ui.state.language = lang;
                         set_en_global(lang.is_en());
@@ -6957,7 +7331,13 @@ unsafe extern "system" fn window_proc(
                         save_state(&ui.state);
                     }
                     HitAction::PickCustomBgColor => {
-                        if let Some(col) = pick_color_dialog(hwnd, ui.state.bg_color) {
+                        ui.modal_dialog_open = true;
+                        let picked = pick_color_dialog(hwnd, ui.state.bg_color);
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                            return 0;
+                        }
+                        ui.modal_dialog_open = false;
+                        if let Some(col) = picked {
                             ui.state.bg_color = col;
                             save_state(&ui.state);
                         }
@@ -6968,7 +7348,13 @@ unsafe extern "system" fn window_proc(
                         } else {
                             "Выберите фото для заднего фона"
                         };
-                        if let Some(path) = pick_image_dialog_titled(hwnd, title) {
+                        ui.modal_dialog_open = true;
+                        let picked = pick_image_dialog_titled(hwnd, title);
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                            return 0;
+                        }
+                        ui.modal_dialog_open = false;
+                        if let Some(path) = picked {
                             ui.state.bg_image_path = Some(path.to_string_lossy().to_string());
                             ui.custom_bg_bmp = None;
                             ui.custom_bg_loaded_path = None;
@@ -6988,7 +7374,7 @@ unsafe extern "system" fn window_proc(
                         if is_dbl_text {
                             ui.app_name_cur.select_all(&ui.app_name_buf);
                         } else if let Some(ref d2d) = ui.d2d {
-                            let rel_x = mx - ui.app_name_text_rect.left;
+                            let rel_x = mx - ui.app_name_text_rect.left + ui.app_name_cur.scroll_x;
                             ui.app_name_cur.set_from_click_x(d2d, &ui.app_name_buf, FontKind::Regular, rel_x);
                         }
                     }
@@ -6997,7 +7383,7 @@ unsafe extern "system" fn window_proc(
                         if is_dbl_text {
                             ui.group_name_cur.select_all(&ui.new_group_name);
                         } else if let Some(ref d2d) = ui.d2d {
-                            let rel_x = mx - ui.group_name_text_rect.left;
+                            let rel_x = mx - ui.group_name_text_rect.left + ui.group_name_cur.scroll_x;
                             ui.group_name_cur.set_from_click_x(d2d, &ui.new_group_name, FontKind::Regular, rel_x);
                         }
                     }
@@ -7006,7 +7392,7 @@ unsafe extern "system" fn window_proc(
                         if is_dbl_text {
                             ui.lyric_edit_cur.select_all(&ui.editing_lyric_buf);
                         } else if let Some(ref d2d) = ui.d2d {
-                            let rel_x = mx - ui.lyric_edit_text_rect.left;
+                            let rel_x = mx - ui.lyric_edit_text_rect.left + ui.lyric_edit_cur.scroll_x;
                             ui.lyric_edit_cur.set_from_click_x(d2d, &ui.editing_lyric_buf, FontKind::SemiBold, rel_x);
                         }
                     }
@@ -7014,7 +7400,7 @@ unsafe extern "system" fn window_proc(
                         ui.state.app_name = "DERZAN SOUND".to_string();
                         ui.app_name_buf = ui.state.app_name.clone();
                         ui.app_name_focused = false;
-                        ui.app_name_cur = TextCursor { pos: ui.app_name_buf.chars().count(), anchor: None };
+                        ui.app_name_cur = TextCursor { pos: ui.app_name_buf.chars().count(), anchor: None, scroll_x: 0.0 };
                         ui.sync_window_title();
                         save_state(&ui.state);
                     }
@@ -7024,10 +7410,17 @@ unsafe extern "system" fn window_proc(
                         } else {
                             "Выберите аватарку приложения"
                         };
-                        if let Some(path) = pick_image_dialog_titled(hwnd, title) {
+                        ui.modal_dialog_open = true;
+                        let picked = pick_image_dialog_titled(hwnd, title);
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                            return 0;
+                        }
+                        ui.modal_dialog_open = false;
+                        if let Some(path) = picked {
                             ui.state.app_avatar_path = Some(path.to_string_lossy().to_string());
                             ui.custom_avatar_bmp = None;
                             ui.custom_avatar_loaded_path = None;
+                            ui.custom_avatar_failed_path = None;
                             save_state(&ui.state);
                         }
                     }
@@ -7035,11 +7428,7 @@ unsafe extern "system" fn window_proc(
                         ui.state.app_avatar_path = None;
                         ui.custom_avatar_bmp = None;
                         ui.custom_avatar_loaded_path = None;
-                        save_state(&ui.state);
-                    }
-                    HitAction::SetEqBassColor(v) => {
-                        ui.state.eq_bass_color = v;
-                        ui.state.eq_color_mode = if v { EqColorMode::Cover } else { EqColorMode::Monochrome };
+                        ui.custom_avatar_failed_path = None;
                         save_state(&ui.state);
                     }
                     HitAction::SetBgTintSurfaces(v) => {
@@ -7055,7 +7444,13 @@ unsafe extern "system" fn window_proc(
                         ui.eq_brush_color = col;
                     }
                     HitAction::PickCustomEqBrushColor => {
-                        if let Some(col) = pick_color_dialog(hwnd, ui.eq_brush_color) {
+                        ui.modal_dialog_open = true;
+                        let picked = pick_color_dialog(hwnd, ui.eq_brush_color);
+                        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                            return 0;
+                        }
+                        ui.modal_dialog_open = false;
+                        if let Some(col) = picked {
                             ui.eq_brush_color = col;
                         }
                     }
@@ -7131,7 +7526,13 @@ unsafe extern "system" fn window_proc(
                 for (_, r, act) in ui.hit_zones.iter().rev() {
                     if r.contains(mx, my) {
                         if let HitAction::PlayIndex(idx) = act {
-                            show_track_group_menu(hwnd, ui, *idx);
+                            let target_idx = *idx;
+                            ui.modal_dialog_open = true;
+                            show_track_group_menu(hwnd, ui, target_idx);
+                            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                                return 0;
+                            }
+                            ui.modal_dialog_open = false;
                             break;
                         }
                     }
@@ -7140,140 +7541,62 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_LBUTTONUP => {
+            // Сбрасываем ВСЕ флаги и завершаем действия ДО ReleaseCapture(),
+            // чтобы синхронный WM_CAPTURECHANGED не столкнулся с активным &mut UiState.
+            let mut need_release = false;
+            let mut need_save = false;
+            let mut need_repaint = false;
+
             if ui.hold_seek_dir != 0 {
-                ReleaseCapture();
                 ui.end_seek_hold();
-                InvalidateRect(hwnd, ptr::null(), 0);
+                need_release = true;
+                need_repaint = true;
             }
             if ui.online_dragging_seek.take().is_some() || ui.online_dragging_vol.take().is_some() {
-                ReleaseCapture();
-                InvalidateRect(hwnd, ptr::null(), 0);
+                need_release = true;
+                need_repaint = true;
             }
-            if ui.dragging_dot_size {
-                ui.dragging_dot_size = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_seek_step {
-                ui.dragging_seek_step = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_crossfade {
-                ui.dragging_crossfade = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_translucency {
-                ui.dragging_translucency = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_dot_pulse {
-                ui.dragging_dot_pulse = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_pulse_sharp {
-                ui.dragging_pulse_sharp = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_title_intro {
-                ui.dragging_title_intro = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_light_fill {
-                ui.dragging_light_fill = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_compact_w {
-                ui.dragging_compact_w = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_compact_h {
-                ui.dragging_compact_h = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_bg_dim {
-                ui.dragging_bg_dim = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_bg_intensity {
-                ui.dragging_bg_intensity = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_bg_blur {
-                ui.dragging_bg_blur = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_bg_fill_main {
-                ui.dragging_bg_fill_main = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_bg_fill_pill_c {
-                ui.dragging_bg_fill_pill_c = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_bg_fill_pill_e {
-                ui.dragging_bg_fill_pill_e = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_bg_fill_vpill_c {
-                ui.dragging_bg_fill_vpill_c = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_bg_fill_vpill_e {
-                ui.dragging_bg_fill_vpill_e = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            if ui.dragging_eq_intensity {
-                ui.dragging_eq_intensity = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
+            let drag_flags: [&mut bool; 19] = [
+                &mut ui.dragging_dot_size,
+                &mut ui.dragging_seek_step,
+                &mut ui.dragging_crossfade,
+                &mut ui.dragging_translucency,
+                &mut ui.dragging_dot_pulse,
+                &mut ui.dragging_pulse_sharp,
+                &mut ui.dragging_title_intro,
+                &mut ui.dragging_light_fill,
+                &mut ui.dragging_compact_w,
+                &mut ui.dragging_compact_h,
+                &mut ui.dragging_bg_dim,
+                &mut ui.dragging_bg_intensity,
+                &mut ui.dragging_bg_blur,
+                &mut ui.dragging_bg_fill_main,
+                &mut ui.dragging_bg_fill_pill_c,
+                &mut ui.dragging_bg_fill_pill_e,
+                &mut ui.dragging_bg_fill_vpill_c,
+                &mut ui.dragging_bg_fill_vpill_e,
+                &mut ui.dragging_eq_intensity,
+            ];
+            for f in drag_flags {
+                if *f {
+                    *f = false;
+                    need_release = true;
+                    need_save = true;
+                    need_repaint = true;
+                }
             }
             if ui.eq_brush_painting {
                 ui.eq_brush_painting = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
+                need_release = true;
+                need_save = true;
+                need_repaint = true;
             }
             if let Some(ps) = ui.preview_dragging_slider.take() {
-                ReleaseCapture();
+                need_release = true;
+                need_repaint = true;
                 match ps {
                     PreviewSlider::Volume => {
-                        save_state(&ui.state);
+                        need_save = true;
                     }
                     PreviewSlider::Seek => {
                         let dur = ui.audio.shared.duration_secs();
@@ -7286,11 +7609,11 @@ unsafe extern "system" fn window_proc(
                         ui.audio.set_scrubbing(false);
                     }
                 }
-                InvalidateRect(hwnd, ptr::null(), 0);
             }
             if ui.dragging_seek {
                 ui.dragging_seek = false;
-                ReleaseCapture();
+                need_release = true;
+                need_repaint = true;
                 let dur = ui.audio.shared.duration_secs();
                 if dur > 0.1 {
                     let target = ui.drag_seek_frac * dur;
@@ -7299,23 +7622,29 @@ unsafe extern "system" fn window_proc(
                     ui.audio.seek(target);
                 }
                 ui.audio.set_scrubbing(false);
-                InvalidateRect(hwnd, ptr::null(), 0);
             }
             if ui.dragging_vol {
                 ui.dragging_vol = false;
-                ReleaseCapture();
-                save_state(&ui.state);
-                InvalidateRect(hwnd, ptr::null(), 0);
+                need_release = true;
+                need_save = true;
+                need_repaint = true;
             }
             if ui.studio_finish_drag(false) {
-                ReleaseCapture();
-                InvalidateRect(hwnd, ptr::null(), 0);
+                need_release = true;
+                need_repaint = true;
             }
             if ui.dragging_scroll {
-                ui.online_dragging_seek = None;
-                ui.online_dragging_vol = None;
                 ui.dragging_scroll = false;
+                need_release = true;
+            }
+            if need_save {
+                save_state(&ui.state);
+            }
+            if need_release {
                 ReleaseCapture();
+            }
+            if need_repaint {
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
@@ -7326,89 +7655,42 @@ unsafe extern "system" fn window_proc(
             ui.studio_finish_drag(true);
             ui.online_dragging_seek = None;
             ui.online_dragging_vol = None;
-            if ui.dragging_dot_size {
-                ui.dragging_dot_size = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_seek_step {
-                ui.dragging_seek_step = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_crossfade {
-                ui.dragging_crossfade = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_translucency {
-                ui.dragging_translucency = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_dot_pulse {
-                ui.dragging_dot_pulse = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_pulse_sharp {
-                ui.dragging_pulse_sharp = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_title_intro {
-                ui.dragging_title_intro = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_light_fill {
-                ui.dragging_light_fill = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_compact_w {
-                ui.dragging_compact_w = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_compact_h {
-                ui.dragging_compact_h = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_bg_dim {
-                ui.dragging_bg_dim = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_bg_intensity {
-                ui.dragging_bg_intensity = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_bg_blur {
-                ui.dragging_bg_blur = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_bg_fill_main {
-                ui.dragging_bg_fill_main = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_bg_fill_pill_c {
-                ui.dragging_bg_fill_pill_c = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_bg_fill_pill_e {
-                ui.dragging_bg_fill_pill_e = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_bg_fill_vpill_c {
-                ui.dragging_bg_fill_vpill_c = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_bg_fill_vpill_e {
-                ui.dragging_bg_fill_vpill_e = false;
-                save_state(&ui.state);
-            }
-            if ui.dragging_eq_intensity {
-                ui.dragging_eq_intensity = false;
-                save_state(&ui.state);
+            let mut need_save = false;
+            let drag_flags: [&mut bool; 19] = [
+                &mut ui.dragging_dot_size,
+                &mut ui.dragging_seek_step,
+                &mut ui.dragging_crossfade,
+                &mut ui.dragging_translucency,
+                &mut ui.dragging_dot_pulse,
+                &mut ui.dragging_pulse_sharp,
+                &mut ui.dragging_title_intro,
+                &mut ui.dragging_light_fill,
+                &mut ui.dragging_compact_w,
+                &mut ui.dragging_compact_h,
+                &mut ui.dragging_bg_dim,
+                &mut ui.dragging_bg_intensity,
+                &mut ui.dragging_bg_blur,
+                &mut ui.dragging_bg_fill_main,
+                &mut ui.dragging_bg_fill_pill_c,
+                &mut ui.dragging_bg_fill_pill_e,
+                &mut ui.dragging_bg_fill_vpill_c,
+                &mut ui.dragging_bg_fill_vpill_e,
+                &mut ui.dragging_eq_intensity,
+            ];
+            for f in drag_flags {
+                if *f {
+                    *f = false;
+                    need_save = true;
+                }
             }
             if ui.eq_brush_painting {
                 ui.eq_brush_painting = false;
-                save_state(&ui.state);
+                need_save = true;
             }
             if let Some(ps) = ui.preview_dragging_slider.take() {
-                if ps == PreviewSlider::Seek {
-                    ui.audio.set_scrubbing(false);
+                match ps {
+                    PreviewSlider::Seek => ui.audio.set_scrubbing(false),
+                    PreviewSlider::Volume => need_save = true,
                 }
             }
             if ui.dragging_seek {
@@ -7417,19 +7699,22 @@ unsafe extern "system" fn window_proc(
             }
             if ui.dragging_vol {
                 ui.dragging_vol = false;
+                need_save = true;
+            }
+            if need_save {
                 save_state(&ui.state);
             }
-            ui.studio_finish_drag(true);
-            ui.online_dragging_seek = None;
-            ui.online_dragging_vol = None;
             ui.dragging_scroll = false;
             0
         }
         WM_MOUSEWHEEL => {
-            if ui.onboarding.open {
+            if ui.onboarding.open || ui.feedback_open || ui.delete_confirm_path.is_some() {
                 return 0;
             }
             let delta = ((wparam >> 16) as i16) as f32 / 120.0;
+            if delta == 0.0 {
+                return 0;
+            }
             let mx = MOUSE_X.load(Ordering::Relaxed) as f32;
             let my = MOUSE_Y.load(Ordering::Relaxed) as f32;
             let vol_wheel_zone = RectF::new(
@@ -7446,6 +7731,7 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             if ui.right_tab == RightTab::Settings
+                && matches!(ui.settings_room, SettingsRoom::Pill | SettingsRoom::Dot)
                 && ui.preview_book_open
                 && ui.preview_expanded
                 && ui.list_rect.contains(mx, my)
@@ -7484,9 +7770,13 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                 }
+                return 0;
             }
             if ui.right_tab == RightTab::Lyrics {
-                if ui.studio.active && ui.list_rect.contains(mx, my) {
+                if !ui.list_rect.contains(mx, my) {
+                    return 0;
+                }
+                if ui.studio.active {
                     let dur = ui.audio.shared.duration_secs().max(1.0);
                     let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
                     if ctrl {
@@ -7505,8 +7795,10 @@ unsafe extern "system" fn window_proc(
                 let max_ls = ui.max_lyric_scroll();
                 ui.lyric_scroll_target = (ui.lyric_scroll_target - delta * 76.0).clamp(-20.0, max_ls);
                 ui.lyric_manual_until = Some(Instant::now() + std::time::Duration::from_secs(3));
-            } else {
+            } else if ui.list_rect.contains(mx, my) {
                 ui.scroll_target = (ui.scroll_target - delta * 96.0).clamp(0.0, ui.max_scroll);
+            } else {
+                return 0;
             }
             if !ui.anim_running {
                 ui.ensure_anim_timer(true);
@@ -7538,15 +7830,15 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
 
-            if ui.delete_confirm_idx.is_some() {
+            if ui.delete_confirm_path.is_some() {
                 match vk {
                     x if x == VK_ESCAPE => {
-                        ui.delete_confirm_idx = None;
+                        ui.delete_confirm_path = None;
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                     x if x == VK_RETURN => {
-                        if let Some(idx) = ui.delete_confirm_idx.take() {
-                            ui.start_deleting_track_anim(idx);
+                        if let Some(p) = ui.delete_confirm_path.take() {
+                            ui.start_deleting_track_anim(p);
                         }
                         ui.ensure_anim_timer(true);
                         InvalidateRect(hwnd, ptr::null(), 0);
@@ -7615,6 +7907,7 @@ unsafe extern "system" fn window_proc(
             }
 
             if ctrl && vk == b'F' as u16 {
+                ui.creating_group = false;
                 ui.switch_right_tab(RightTab::Library);
                 ui.search_focused = true;
                 ui.search_cur.select_all(&ui.search_query);
@@ -7641,7 +7934,7 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
 
-            if ui.creating_group {
+            if ui.creating_group && ui.right_tab == RightTab::Groups {
                 if apply_text_edit_keydown(&mut ui.group_name_cur, &mut ui.new_group_name, vk, ctrl, shift, 40).is_some() {
                     ui.caret_blink_t = 0.0;
                     ui.ensure_anim_timer(true);
@@ -7865,7 +8158,7 @@ unsafe extern "system" fn window_proc(
                     ui.audio.set_volume(ui.state.volume);
                     save_state(&ui.state);
                 }
-                x if x == b'M' as u16 => {
+                x if !ctrl && x == b'M' as u16 => {
                     if ui.state.volume > 0.005 {
                         ui.muted_prev_vol = ui.state.volume;
                         ui.state.volume = 0.0;
@@ -7875,11 +8168,11 @@ unsafe extern "system" fn window_proc(
                     ui.audio.set_volume(ui.state.volume);
                     save_state(&ui.state);
                 }
-                x if x == b'S' as u16 => {
+                x if !ctrl && x == b'S' as u16 => {
                     ui.state.shuffle = !ui.state.shuffle;
                     save_state(&ui.state);
                 }
-                x if x == b'R' as u16 => {
+                x if !ctrl && x == b'R' as u16 => {
                     ui.state.repeat = match ui.state.repeat {
                         RepeatMode::All => RepeatMode::One,
                         RepeatMode::One => RepeatMode::Off,
@@ -7887,7 +8180,7 @@ unsafe extern "system" fn window_proc(
                     };
                     save_state(&ui.state);
                 }
-                x if x == b'L' as u16 => {
+                x if !ctrl && x == b'L' as u16 => {
                     let next = if ui.right_tab == RightTab::Lyrics {
                         RightTab::Library
                     } else {
@@ -7906,6 +8199,9 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_CHAR => {
+            if ui.onboarding.open || ui.delete_confirm_path.is_some() {
+                return 0;
+            }
             if ui.feedback_open {
                 if let Some(ch) = char::from_u32(wparam as u32) {
                     if !ch.is_control() {
@@ -7932,7 +8228,7 @@ unsafe extern "system" fn window_proc(
                 }
                 return 0;
             }
-            if ui.creating_group {
+            if ui.creating_group && ui.right_tab == RightTab::Groups {
                 if let Some(ch) = char::from_u32(wparam as u32) {
                     if !ch.is_control() {
                         ui.group_name_cur.insert_char(&mut ui.new_group_name, ch, 40);
@@ -8006,27 +8302,44 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                     SyncEvent::Done {
-                        track_idx,
-                        track_path: _,
+                        track_idx: _,
+                        track_path,
                         result,
                     } => {
                         ui.sync_busy = false;
+                        let is_cur = ui
+                            .current_idx
+                            .and_then(|i| ui.tracks.get(i))
+                            .map(|t| t.path == track_path)
+                            .unwrap_or(false);
                         match result {
                             Ok(data) => {
-                                if Some(track_idx) == ui.current_idx {
+                                let editing_this = is_cur && ui.editing_lyric_idx.is_some();
+                                let save_res = if !editing_this {
+                                    let raw = lyrics::serialize_lrc(&data);
+                                    lyrics::save_lyrics_lrc(&track_path, &raw)
+                                } else {
+                                    Ok(())
+                                };
+                                if is_cur && !editing_this {
                                     ui.lyrics_data = Some(data);
                                     ui.lyrics_loading = false;
                                     ui.active_lyric_idx = None;
                                     ui.lyric_bounce_t = 0.0;
-                                    ui.sync_status = if ui.state.language.is_en() {
-                                        "Synced 1:1 ✓".to_string()
-                                    } else {
-                                        "Синхронизировано 1 к 1 ✓".to_string()
+                                    ui.sync_status = match save_res {
+                                        Ok(()) => {
+                                            if ui.state.language.is_en() {
+                                                "Synced 1:1 ✓".to_string()
+                                            } else {
+                                                "Синхронизировано 1 к 1 ✓".to_string()
+                                            }
+                                        }
+                                        Err(e) => e,
                                     };
                                 }
                             }
                             Err(e) => {
-                                if Some(track_idx) == ui.current_idx {
+                                if is_cur {
                                     ui.sync_status = e;
                                 }
                             }
@@ -8091,9 +8404,19 @@ unsafe extern "system" fn window_proc(
                     break;
                 };
                 ui.thumb_pending.remove(&msg.path);
+                let has_target = ui
+                    .d2d
+                    .as_ref()
+                    .and_then(|d| d.target.as_ref())
+                    .is_some();
                 let mut bmp = None;
+                let mut skip_cache = false;
                 if let Some((w, h, bgra)) = msg.decoded {
-                    bmp = ui.d2d.as_ref().and_then(|d| d.create_bitmap_bgra(w, h, &bgra));
+                    if has_target {
+                        bmp = ui.d2d.as_ref().and_then(|d| d.create_bitmap_bgra(w, h, &bgra));
+                    } else {
+                        skip_cache = true;
+                    }
                     let matched_ids: Vec<usize> = ui
                         .book_synced_by_idx
                         .iter()
@@ -8119,7 +8442,9 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                 }
-                ui.thumb_cache.insert(msg.path, bmp);
+                if !skip_cache {
+                    ui.thumb_cache.insert(msg.path, bmp);
+                }
                 processed += 1;
             }
             if processed == 8 {
@@ -8130,7 +8455,12 @@ unsafe extern "system" fn window_proc(
         }
         WM_APP_COVER => {
             while let Ok(msg) = ui.cover_rx.try_recv() {
-                if Some(msg.track_idx) == ui.current_idx {
+                let is_cur = ui
+                    .current_idx
+                    .and_then(|i| ui.tracks.get(i))
+                    .map(|t| t.path == msg.path)
+                    .unwrap_or(false);
+                if is_cur {
                     if ui.cover_bmp.is_some() && ui.prev_cover_bmp.is_none() {
                         ui.prev_cover_bmp = ui.cover_bmp.take();
                     }
@@ -8171,7 +8501,12 @@ unsafe extern "system" fn window_proc(
         }
         WM_APP_LYRICS => {
             while let Ok(msg) = ui.lyrics_rx.try_recv() {
-                if Some(msg.track_idx) == ui.current_idx {
+                let is_cur = ui
+                    .current_idx
+                    .and_then(|i| ui.tracks.get(i))
+                    .map(|t| t.path == msg.path)
+                    .unwrap_or(false);
+                if is_cur {
                     ui.lyrics_loading = false;
                     ui.lyrics_data = msg.data;
                     ui.active_lyric_idx = None;
@@ -8191,7 +8526,12 @@ unsafe extern "system" fn window_proc(
                     ui.hide_to_pill();
                 }
             } else if ev == WM_RBUTTONUP {
+                ui.modal_dialog_open = true;
                 show_tray_menu(hwnd, ui);
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                    return 0;
+                }
+                ui.modal_dialog_open = false;
             }
             0
         }
@@ -8248,6 +8588,11 @@ unsafe extern "system" fn window_proc(
                                 format!("Group {}", ui.state.groups.len() + 1)
                             } else {
                                 format!("Группа {}", ui.state.groups.len() + 1)
+                            };
+                            ui.group_name_cur = TextCursor {
+                                pos: ui.new_group_name.chars().count(),
+                                anchor: None,
+                                scroll_x: 0.0,
                             };
                             ui.new_group_avatar = None;
                             ui.new_group_avatar_bmp = None;
@@ -8369,6 +8714,9 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_CLOSE => {
+            if ui.modal_dialog_open {
+                return 0;
+            }
             if !ui.force_quit {
                 ui.hide_to_pill();
                 return 0;
@@ -8395,8 +8743,10 @@ unsafe extern "system" fn window_proc(
                 ui.timer_period_active = false;
             }
             ui.audio.stop();
-            drop(Box::from_raw(ptr));
+            ui.preview_audio.stop();
+            ui.ui_destroyed_flag.store(true, Ordering::Release);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             PostQuitMessage(0);
             0
         }
@@ -8411,12 +8761,13 @@ fn draw_editable_text(
     rect: RectF,
     font: FontKind,
     focused: bool,
-    cur: &TextCursor,
+    cur: &mut TextCursor,
     caret_blink_t: f32,
     text_col: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
     ph_col: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
 ) {
     if text.is_empty() {
+        cur.scroll_x = 0.0;
         d2d.draw_text(placeholder, rect, font, ph_col, HAlign::Left);
         if focused && caret_blink_t < 0.58 {
             let cy = (rect.top + rect.bottom) * 0.5;
@@ -8444,6 +8795,7 @@ fn draw_editable_text(
     } else {
         0.0
     };
+    cur.scroll_x = scroll_x;
 
     d2d.push_clip(rect);
     if focused {
@@ -8627,8 +8979,25 @@ unsafe fn paint_ui(ui: &mut UiState) {
         MOUSE_X.store(pt.x, Ordering::Relaxed);
         MOUSE_Y.store(pt.y, Ordering::Relaxed);
     }
-    let mx = MOUSE_X.load(Ordering::Relaxed) as f32;
-    let my = MOUSE_Y.load(Ordering::Relaxed) as f32;
+    let real_mx = MOUSE_X.load(Ordering::Relaxed) as f32;
+    let real_my = MOUSE_Y.load(Ordering::Relaxed) as f32;
+    let modal_open = ui.onboarding.open || ui.feedback_open || ui.delete_confirm_path.is_some();
+    let (mx, my) = if modal_open {
+        (-10000.0, -10000.0)
+    } else {
+        (real_mx, real_my)
+    };
+
+    // Восстанавливаем обложку и ауру из сырых BGRA после пересоздания D2D target
+    if ui.cover_bmp.is_none() {
+        if let Some((cw, ch, ref bgra)) = ui.last_cover_bgra {
+            ui.cover_bmp = d2d.create_bitmap_bgra(cw, ch, bgra);
+            ui.aura_circle_bmp = metadata::build_directional_aura_bgra(cw, ch, bgra, true)
+                .and_then(|(aw, ah, ab)| d2d.create_bitmap_bgra(aw, ah, &ab));
+            ui.aura_rect_bmp = metadata::build_directional_aura_bgra(cw, ch, bgra, false)
+                .and_then(|(aw, ah, ab)| d2d.create_bitmap_bgra(aw, ah, &ab));
+        }
+    }
 
     ui.hit_zones.clear();
     for s in ui.hover_slots.iter_mut() {
@@ -8765,17 +9134,17 @@ unsafe fn paint_ui(ui: &mut UiState) {
         search_text_rect,
         FontKind::Regular,
         ui.search_focused,
-        &ui.search_cur,
+        &mut ui.search_cur,
         ui.caret_blink_t,
         COLOR_TEXT,
         COLOR_FAINT,
     );
+    ui.hit_zones.push((10, search_rect, HitAction::SearchBox));
     if !ui.search_query.is_empty() {
         let clr_rect = RectF::new(search_rect.right - 24.0, search_rect.top + 4.0, search_rect.right - 4.0, search_rect.bottom - 4.0);
         d2d.draw_icon_close((clr_rect.left + clr_rect.right) * 0.5, (clr_rect.top + clr_rect.bottom) * 0.5, 5.5, COLOR_MUTED);
         ui.hit_zones.push((11, clr_rect, HitAction::ClearSearch));
     }
-    ui.hit_zones.push((10, search_rect, HitAction::SearchBox));
 
     d2d.fill_round_rect(ram_rect, 7.0, rgba(255, 255, 255, 0.06));
     d2d.draw_round_rect(ram_rect, 7.0, COLOR_BORDER, 1.0);
@@ -9065,7 +9434,12 @@ unsafe fn paint_ui(ui: &mut UiState) {
     let list_outer = RectF::new(np_rect.right + pad, TOPBAR_H + pad, w - pad, h - pad);
     d2d.draw_card(list_outer, 14.0, panel_top, panel_bot, COLOR_BORDER, COLOR_HIGHLIGHT);
 
-    let seg_w = (list_outer.width() - 112.0).clamp(368.0, 480.0);
+    let right_btn_reserve = if ui.right_tab == RightTab::Settings {
+        152.0
+    } else {
+        112.0
+    };
+    let seg_w = (list_outer.width() - right_btn_reserve).clamp(320.0, 480.0);
     let seg_box = RectF::new(list_outer.left + 12.0, list_outer.top + 10.0, list_outer.left + 12.0 + seg_w, list_outer.top + 38.0);
     d2d.fill_round_rect(seg_box, 8.0, rgba(255, 255, 255, 0.04));
     d2d.draw_round_rect(seg_box, 8.0, rgba(255, 255, 255, 0.08), 1.0);
@@ -9181,6 +9555,7 @@ unsafe fn paint_ui(ui: &mut UiState) {
     }
 
     let view_h = ui.list_rect.height().max(1.0);
+    ui.scroll_viewport_rect = ui.list_rect;
     d2d.push_clip(ui.list_rect);
 
     let tab_ease = (1.0 - (1.0 - ui.tab_fade.clamp(0.0, 1.0)).powi(4)).max(0.06);
@@ -9225,15 +9600,21 @@ unsafe fn paint_ui(ui: &mut UiState) {
     }
 
     // Скроллбар правой панели
-    if ui.right_tab != RightTab::Lyrics && ui.max_scroll > 0.0 {
-        let content_h = view_h + ui.max_scroll;
+    if ui.right_tab != RightTab::Lyrics && ui.right_tab != RightTab::Online && ui.max_scroll > 0.0 {
+        let vp = if ui.scroll_viewport_rect.height() > 10.0 {
+            ui.scroll_viewport_rect
+        } else {
+            ui.list_rect
+        };
+        let vp_h = vp.height().max(1.0);
+        let content_h = vp_h + ui.max_scroll;
         let sb_x = list_outer.right - 13.0;
-        let track = RectF::new(sb_x, ui.list_rect.top, sb_x + 5.0, ui.list_rect.bottom);
+        let track = RectF::new(sb_x, vp.top, sb_x + 5.0, vp.bottom);
         d2d.fill_round_rect(track, 2.5, rgba(255, 255, 255, 0.05));
-        let min_thumb = 28.0_f32.min(view_h);
-        let thumb_h = (view_h * (view_h / content_h)).clamp(min_thumb, view_h);
+        let min_thumb = 28.0_f32.min(vp_h);
+        let thumb_h = (vp_h * (vp_h / content_h)).clamp(min_thumb, vp_h);
         let frac_sb = (ui.scroll_cur / ui.max_scroll).clamp(0.0, 1.0);
-        let thumb_y = ui.list_rect.top + frac_sb * (view_h - thumb_h);
+        let thumb_y = vp.top + frac_sb * (vp_h - thumb_h);
         ui.scrollbar_thumb_rect = RectF::new(sb_x, thumb_y, sb_x + 5.0, thumb_y + thumb_h);
         let sb_col = if ui.dragging_scroll || ui.scrollbar_thumb_rect.contains(mx, my) {
             rgba(255, 255, 255, 0.45)
@@ -9245,28 +9626,28 @@ unsafe fn paint_ui(ui: &mut UiState) {
         ui.scrollbar_thumb_rect = RectF::new(0.0, 0.0, 0.0, 0.0);
     }
 
-    if let Some(del_idx) = ui.delete_confirm_idx {
-        paint_delete_confirm_modal(&d2d, ui, w, h, mx, my, del_idx);
+    if let Some(del_path) = ui.delete_confirm_path.clone() {
+        paint_delete_confirm_modal(&d2d, ui, w, h, real_mx, real_my, &del_path);
     }
 
     if ui.feedback_open {
-        paint_feedback_modal(&d2d, ui, w, h, mx, my);
+        paint_feedback_modal(&d2d, ui, w, h, real_mx, real_my);
     }
 
     if ui.onboarding.is_animating() {
-        onboarding::paint_onboarding(&d2d, ui, w, h, mx, my);
+        onboarding::paint_onboarding(&d2d, ui, w, h, real_mx, real_my);
     }
 
     ui.hover_slots.retain(|s| s.seen || s.weight > 0.01);
     let slider_hit_hover = |sr: RectF| {
         sr.width() > 10.0
-            && RectF::new(sr.left - 4.0, sr.top - 10.0, sr.right + 4.0, sr.bottom + 10.0).contains(mx, my)
+            && RectF::new(sr.left - 4.0, sr.top - 10.0, sr.right + 4.0, sr.bottom + 10.0).contains(real_mx, real_my)
     };
     let over_settings_controls = !ui.onboarding.open
-        && ui.delete_confirm_idx.is_none()
+        && ui.delete_confirm_path.is_none()
         && !ui.feedback_open
         && ui.right_tab == RightTab::Settings
-        && ui.list_rect.contains(mx, my)
+        && ui.list_rect.contains(real_mx, real_my)
         && (slider_hit_hover(ui.dot_size_slider_rect)
             || slider_hit_hover(ui.seek_step_slider_rect)
             || slider_hit_hover(ui.crossfade_slider_rect)
@@ -9286,20 +9667,22 @@ unsafe fn paint_ui(ui: &mut UiState) {
             || slider_hit_hover(ui.bg_fill_vpill_c_slider_rect)
             || slider_hit_hover(ui.bg_fill_vpill_e_slider_rect)
             || slider_hit_hover(ui.eq_intensity_slider_rect)
-            || (ui.state.eq_color_mode == EqColorMode::CustomBrush
+            || (ui.settings_room == SettingsRoom::Customization
+                && ui.state.eq_color_mode == EqColorMode::CustomBrush
                 && ui.eq_preview_rect.width() > 20.0
-                && ui.eq_preview_rect.contains(mx, my))
-            || ui.preview_hit_zones.iter().any(|(r, _)| r.contains(mx, my))
-            || (ui.preview_body_rect.width() > 4.0 && {
-                let pad = if ui.state.pill_dot_mode && !ui.preview_expanded { 6.0 } else { 0.0 };
-                RectF::new(
-                    ui.preview_body_rect.left - pad,
-                    ui.preview_body_rect.top - pad,
-                    ui.preview_body_rect.right + pad,
-                    ui.preview_body_rect.bottom + pad,
-                )
-                .contains(mx, my)
-            }));
+                && ui.eq_preview_rect.contains(real_mx, real_my))
+            || (matches!(ui.settings_room, SettingsRoom::Pill | SettingsRoom::Dot)
+                && (ui.preview_hit_zones.iter().any(|(r, _)| r.contains(real_mx, real_my))
+                    || (ui.preview_body_rect.width() > 4.0 && {
+                        let pad = if ui.settings_room == SettingsRoom::Dot && !ui.preview_expanded { 6.0 } else { 0.0 };
+                        RectF::new(
+                            ui.preview_body_rect.left - pad,
+                            ui.preview_body_rect.top - pad,
+                            ui.preview_body_rect.right + pad,
+                            ui.preview_body_rect.bottom + pad,
+                        )
+                        .contains(real_mx, real_my)
+                    }))));
     let is_text_zone = |act: &HitAction| {
         matches!(
             act,
@@ -9313,31 +9696,66 @@ unsafe fn paint_ui(ui: &mut UiState) {
                 | HitAction::FeedbackFocusBody
         )
     };
+    let top_hit = ui
+        .hit_zones
+        .iter()
+        .rev()
+        .find(|(_, r, _)| r.contains(real_mx, real_my));
     let over_text = !ui.onboarding.open
-        && ui.delete_confirm_idx.is_none()
-        && ui.hit_zones.iter().rev().any(|(_, r, act)| is_text_zone(act) && r.contains(mx, my));
+        && ui.delete_confirm_path.is_none()
+        && top_hit.map(|(_, _, act)| is_text_zone(act)).unwrap_or(false);
     OVER_TEXT_INPUT.store(over_text, Ordering::Relaxed);
-    let over_any = if ui.onboarding.open || ui.feedback_open {
-        ui.hit_zones
-            .iter()
-            .any(|(_, r, act)| !matches!(act, HitAction::FeedbackModalNoop | HitAction::CloseFeedbackModal) && r.contains(mx, my))
+    let over_any = if ui.onboarding.open {
+        top_hit.is_some()
+    } else if ui.delete_confirm_path.is_some() {
+        matches!(
+            top_hit,
+            Some((id, _, HitAction::ConfirmDeleteTrack | HitAction::CancelDeleteTrack)) if *id != 990
+        )
+    } else if ui.feedback_open {
+        matches!(
+            top_hit,
+            Some((id, _, act)) if *id != 9400 && !matches!(act, HitAction::FeedbackModalNoop)
+        )
     } else {
-        ui.hit_zones.iter().any(|(_, r, _)| r.contains(mx, my))
+        let seek_pad = RectF::new(
+            ui.seek_rect.left - 4.0,
+            ui.seek_rect.top - 10.0,
+            ui.seek_rect.right + 4.0,
+            ui.seek_rect.bottom + 10.0,
+        );
+        let vol_pad = RectF::new(
+            ui.vol_rect.left - 4.0,
+            ui.vol_rect.top - 10.0,
+            ui.vol_rect.right + 4.0,
+            ui.vol_rect.bottom + 10.0,
+        );
+        let over_online_bars = ui.right_tab == RightTab::Online
+            && (ui.online_seek_bars.iter().any(|(_, r)| {
+                RectF::new(r.left - 3.0, r.top - 7.0, r.right + 3.0, r.bottom + 7.0)
+                    .contains(real_mx, real_my)
+            }) || ui.online_vol_bars.iter().any(|(_, r)| {
+                RectF::new(r.left - 4.0, r.top - 7.0, r.right + 4.0, r.bottom + 7.0)
+                    .contains(real_mx, real_my)
+            }));
+        top_hit.is_some()
             || over_settings_controls
-            || (ui.right_tab != RightTab::Lyrics && ui.max_scroll > 0.0 && ui.scrollbar_thumb_rect.contains(mx, my))
-            || ui.seek_rect.contains(mx, my)
-            || ui.vol_rect.contains(mx, my)
+            || over_online_bars
+            || (ui.right_tab != RightTab::Lyrics
+                && ui.right_tab != RightTab::Online
+                && ui.max_scroll > 0.0
+                && ui.scrollbar_thumb_rect.contains(real_mx, real_my))
+            || (ui.seek_rect.width() > 4.0 && seek_pad.contains(real_mx, real_my))
+            || (ui.vol_rect.width() > 4.0 && vol_pad.contains(real_mx, real_my))
     };
     OVER_CLICKABLE.store(over_any, Ordering::Relaxed);
 
-    if !d2d.end_draw() {
-        ui.custom_bg_bmp = None;
-        ui.custom_avatar_bmp = None;
-        for th in &mut ui.feedback_thumbs {
-            *th = None;
-        }
-    }
+    let end_ok = d2d.end_draw();
     ui.d2d = Some(d2d);
+    if !end_ok {
+        ui.invalidate_d2d_bitmaps();
+        InvalidateRect(ui.hwnd, ptr::null(), 0);
+    }
 }
 
 pub(crate) fn hover_weight_slots(slots: &mut Vec<HoverSlot>, last_dt: f32, id: u64, hovered: bool) -> f32 {
@@ -9783,10 +10201,10 @@ fn paint_delete_confirm_modal(
     h: f32,
     mx: f32,
     my: f32,
-    idx: usize,
+    path: &Path,
 ) {
-    let Some(track) = ui.tracks.get(idx).cloned() else {
-        ui.delete_confirm_idx = None;
+    let Some(track) = ui.tracks.iter().find(|t| t.path == path).cloned() else {
+        ui.delete_confirm_path = None;
         return;
     };
     let t = ui.delete_modal_t.clamp(0.0, 1.0);
@@ -9870,7 +10288,7 @@ fn paint_delete_confirm_modal(
 
     ui.hit_zones.clear();
     ui.hit_zones.push((990, RectF::new(0.0, 0.0, w, h), HitAction::CancelDeleteTrack));
-    ui.hit_zones.push((993, modal, HitAction::CancelDeleteTrack));
+    ui.hit_zones.push((993, modal, HitAction::DeleteModalNoop));
     ui.hit_zones.push((991, b_cancel, HitAction::CancelDeleteTrack));
     ui.hit_zones.push((992, b_del, HitAction::ConfirmDeleteTrack));
 }
@@ -9944,6 +10362,7 @@ fn paint_groups_panel(
         let body_top = hdr_r.bottom + 10.0;
         let body_h = (list_r.bottom - body_top).max(1.0);
         let body_clip = RectF::new(list_r.left, body_top, list_r.right, list_r.bottom);
+        ui.scroll_viewport_rect = body_clip;
         d2d.push_clip(body_clip);
 
         if ui.group_pick_mode {
@@ -10110,7 +10529,7 @@ fn paint_groups_panel(
                 grp_text_r,
                 FontKind::Regular,
                 true,
-                &ui.group_name_cur,
+                &mut ui.group_name_cur,
                 ui.caret_blink_t,
                 COLOR_TEXT,
                 COLOR_FAINT,
@@ -10137,8 +10556,12 @@ fn paint_groups_panel(
         let groups_count = ui.state.groups.len();
         let g_row_h = 72.0;
         let g_gap = 8.0;
-        let content_h = (create_h + groups_count as f32 * (g_row_h + g_gap)).max(0.0);
-        ui.max_scroll = (content_h - view_h).max(0.0);
+        let groups_clip = RectF::new(list_r.left, list_r.top + create_h, list_r.right, list_r.bottom);
+        let groups_view_h = groups_clip.height().max(1.0);
+        let _ = view_h;
+        ui.scroll_viewport_rect = groups_clip;
+        let content_h = (groups_count as f32 * (g_row_h + g_gap) - g_gap).max(0.0);
+        ui.max_scroll = (content_h - groups_view_h).max(0.0);
         ui.scroll_target = ui.scroll_target.clamp(0.0, ui.max_scroll);
         ui.scroll_cur = ui.scroll_cur.clamp(0.0, ui.max_scroll);
 
@@ -10150,15 +10573,16 @@ fn paint_groups_panel(
             };
             d2d.draw_text(msg, list_r, FontKind::Regular, COLOR_MUTED, HAlign::Center);
         } else {
+            d2d.push_clip(groups_clip);
             let groups_snapshot = ui.state.groups.clone();
             for (gi, grp) in groups_snapshot.iter().enumerate() {
-                let y = list_r.top + create_h + gi as f32 * (g_row_h + g_gap) - ui.scroll_cur;
-                if y + g_row_h < list_r.top || y > list_r.bottom {
+                let y = groups_clip.top + gi as f32 * (g_row_h + g_gap) - ui.scroll_cur;
+                if y + g_row_h < groups_clip.top || y > groups_clip.bottom {
                     continue;
                 }
                 let row = RectF::new(list_r.left, y, list_r.right, y + g_row_h);
                 let is_playing_grp = ui.active_play_group == Some(grp.id);
-                let hov = list_r.contains(mx, my) && row.contains(mx, my);
+                let hov = groups_clip.contains(mx, my) && row.contains(mx, my);
                 let hw = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 6200 + grp.id, hov);
                 let fill = if is_playing_grp {
                     ui.tint_surface(rgba(34, 34, 42, 0.95 * alpha))
@@ -10179,33 +10603,34 @@ fn paint_groups_panel(
                 };
                 d2d.draw_text(&info, RectF::new(av_r.right + 14.0, row.top + 36.0, row.right - 160.0, row.top + 56.0), FontKind::Small, COLOR_MUTED, HAlign::Left);
 
-                if let Some(clipped) = row.intersect(list_r) {
+                if let Some(clipped) = row.intersect(groups_clip) {
                     ui.hit_zones.push((6200 + grp.id, clipped, HitAction::SelectGroup(grp.id)));
                 }
 
                 let b_play = RectF::new(row.right - 144.0, row.top + 20.0, row.right - 110.0, row.top + 52.0);
-                let hp = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 6400 + grp.id, b_play.contains(mx, my));
+                let hp = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 6400 + grp.id, groups_clip.contains(mx, my) && b_play.contains(mx, my));
                 d2d.draw_button(b_play, 8.0, hp, ButtonStyle::Accent, "", FontKind::Badge);
                 d2d.draw_icon_play((b_play.left + b_play.right) * 0.5, (b_play.top + b_play.bottom) * 0.5, 6.2, rgb(9, 9, 12));
-                if let Some(cb) = b_play.intersect(list_r) {
+                if let Some(cb) = b_play.intersect(groups_clip) {
                     ui.hit_zones.push((6400 + grp.id, cb, HitAction::PlayGroup(grp.id)));
                 }
 
                 let b_ph = RectF::new(row.right - 102.0, row.top + 20.0, row.right - 48.0, row.top + 52.0);
-                let hph = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 6600 + grp.id, b_ph.contains(mx, my));
+                let hph = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 6600 + grp.id, groups_clip.contains(mx, my) && b_ph.contains(mx, my));
                 d2d.draw_button(b_ph, 8.0, hph, ButtonStyle::Default, if is_en { "Photo" } else { "Фото" }, FontKind::Badge);
-                if let Some(cb) = b_ph.intersect(list_r) {
+                if let Some(cb) = b_ph.intersect(groups_clip) {
                     ui.hit_zones.push((6600 + grp.id, cb, HitAction::ChangeGroupAvatar(grp.id)));
                 }
 
                 let b_del = RectF::new(row.right - 40.0, row.top + 20.0, row.right - 10.0, row.top + 52.0);
-                let hd = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 6800 + grp.id, b_del.contains(mx, my));
+                let hd = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 6800 + grp.id, groups_clip.contains(mx, my) && b_del.contains(mx, my));
                 d2d.draw_button(b_del, 8.0, hd, ButtonStyle::Default, "", FontKind::Badge);
                 d2d.draw_icon_close((b_del.left + b_del.right) * 0.5, (b_del.top + b_del.bottom) * 0.5, 5.5, COLOR_TEXT);
-                if let Some(cb) = b_del.intersect(list_r) {
+                if let Some(cb) = b_del.intersect(groups_clip) {
                     ui.hit_zones.push((6800 + grp.id, cb, HitAction::DeleteGroup(grp.id)));
                 }
             }
+            d2d.pop_clip();
         }
     }
 
@@ -10361,6 +10786,7 @@ fn paint_flow_panel(
     let body_top = q_hdr_y + 24.0;
     let body_h = (list_r.bottom - body_top).max(1.0);
     let body_clip = RectF::new(list_r.left, body_top, list_r.right, list_r.bottom);
+    ui.scroll_viewport_rect = body_clip;
     d2d.push_clip(body_clip);
 
     let q_len = ui.flow_queue.len();
@@ -10579,10 +11005,14 @@ fn paint_lyrics_panel(
             d2d.draw_text(sub_txt, sub_r, FontKind::Small, with_alpha_helper(COLOR_MUTED, panel_alpha), HAlign::Center);
             if ui.current_idx.is_some() {
                 let cx = (lbox.left + lbox.right) * 0.5;
-                let b_find = RectF::new(cx - 266.0, cy + 16.0, cx - 126.0, cy + 48.0);
-                let b_retry = RectF::new(cx - 118.0, cy + 16.0, cx - 2.0, cy + 48.0);
-                let b_auto = RectF::new(cx + 6.0, cy + 16.0, cx + 148.0, cy + 48.0);
-                let b_add = RectF::new(cx + 156.0, cy + 16.0, cx + 266.0, cy + 48.0);
+                let total_w = (lbox.width() - 24.0).clamp(340.0, 532.0);
+                let gap_b = 8.0;
+                let bw = ((total_w - gap_b * 3.0) / 4.0).max(78.0);
+                let sx = cx - (bw * 4.0 + gap_b * 3.0) * 0.5;
+                let b_find = RectF::new(sx, cy + 16.0, sx + bw, cy + 48.0);
+                let b_retry = RectF::new(b_find.right + gap_b, cy + 16.0, b_find.right + gap_b + bw, cy + 48.0);
+                let b_auto = RectF::new(b_retry.right + gap_b, cy + 16.0, b_retry.right + gap_b + bw, cy + 48.0);
+                let b_add = RectF::new(b_auto.right + gap_b, cy + 16.0, b_auto.right + gap_b + bw, cy + 48.0);
                 let hf = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 790, b_find.contains(mx, my));
                 let hr = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 793, b_retry.contains(mx, my));
                 let ha = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 807, b_auto.contains(mx, my));
@@ -10638,22 +11068,29 @@ fn paint_lyrics_panel(
 
             let sync_r = RectF::new(lbox.left + 8.0, lbox.top + 38.0, lbox.right - 8.0, lbox.top + 68.0);
             if ui.tap_sync_active {
+                let tight_tap = sync_r.width() < 520.0;
+                let w_cancel = if tight_tap { 64.0 } else { 74.0 };
+                let w_save = if tight_tap { 78.0 } else { 96.0 };
+                let w_undo = if tight_tap { 60.0 } else { 74.0 };
+                let w_mark = if tight_tap { 116.0 } else { 144.0 };
+                let b_cancel = RectF::new(sync_r.right - w_cancel, sync_r.top + 2.0, sync_r.right, sync_r.bottom - 2.0);
+                let b_save = RectF::new(b_cancel.left - 5.0 - w_save, sync_r.top + 2.0, b_cancel.left - 5.0, sync_r.bottom - 2.0);
+                let b_undo = RectF::new(b_save.left - 5.0 - w_undo, sync_r.top + 2.0, b_save.left - 5.0, sync_r.bottom - 2.0);
+                let b_mark = RectF::new(b_undo.left - 5.0 - w_mark, sync_r.top + 2.0, b_undo.left - 5.0, sync_r.bottom - 2.0);
                 let cnt_txt = if is_en {
                     format!("Line {} / {}", ui.tap_sync_idx + 1, ldata.lines.len())
                 } else {
                     format!("Строка {} / {}", ui.tap_sync_idx + 1, ldata.lines.len())
                 };
-                d2d.draw_text(
-                    &cnt_txt,
-                    RectF::new(sync_r.left, sync_r.top, sync_r.left + 130.0, sync_r.bottom),
-                    FontKind::Mono,
-                    with_alpha_helper(COLOR_TEXT, panel_alpha),
-                    HAlign::Left,
-                );
-                let b_cancel = RectF::new(sync_r.right - 74.0, sync_r.top + 2.0, sync_r.right, sync_r.bottom - 2.0);
-                let b_save = RectF::new(b_cancel.left - 96.0, sync_r.top + 2.0, b_cancel.left - 6.0, sync_r.bottom - 2.0);
-                let b_undo = RectF::new(b_save.left - 74.0, sync_r.top + 2.0, b_save.left - 6.0, sync_r.bottom - 2.0);
-                let b_mark = RectF::new(b_undo.left - 144.0, sync_r.top + 2.0, b_undo.left - 6.0, sync_r.bottom - 2.0);
+                if b_mark.left > sync_r.left + 44.0 {
+                    d2d.draw_text(
+                        &cnt_txt,
+                        RectF::new(sync_r.left, sync_r.top, b_mark.left - 6.0, sync_r.bottom),
+                        FontKind::Mono,
+                        with_alpha_helper(COLOR_TEXT, panel_alpha),
+                        HAlign::Left,
+                    );
+                }
 
                 let hm = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 810, b_mark.contains(mx, my));
                 let hu = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 811, b_undo.contains(mx, my));
@@ -10670,6 +11107,9 @@ fn paint_lyrics_panel(
                 ui.hit_zones.push((812, b_save, HitAction::LyricsTapSave));
                 ui.hit_zones.push((813, b_cancel, HitAction::LyricsToggleTapSync));
             } else {
+                let tight_sync = sync_r.width() < 540.0;
+                let sh_w = if tight_sync { 40.0 } else { 46.0 };
+                let sh_step = sh_w + 3.0;
                 let mut x = sync_r.left;
                 let shifts = if is_en {
                     [
@@ -10687,34 +11127,46 @@ fn paint_lyrics_panel(
                     ]
                 };
                 for (id, lbl, dlt) in shifts {
-                    let br = RectF::new(x, sync_r.top + 2.0, x + 46.0, sync_r.bottom - 2.0);
+                    let br = RectF::new(x, sync_r.top + 2.0, x + sh_w, sync_r.bottom - 2.0);
                     let h = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id, br.contains(mx, my));
                     d2d.draw_button_alpha(br, 7.0, h, ButtonStyle::Default, lbl, FontKind::Badge, panel_alpha);
                     ui.hit_zones.push((id, br, HitAction::LyricsShift(dlt)));
-                    x += 50.0;
+                    x += sh_step;
                 }
-                let b_now = RectF::new(x + 2.0, sync_r.top + 2.0, x + 104.0, sync_r.bottom - 2.0);
+                let now_w = if tight_sync { 86.0 } else { 102.0 };
+                let b_now = RectF::new(x + 2.0, sync_r.top + 2.0, x + 2.0 + now_w, sync_r.bottom - 2.0);
                 let h_now = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 805, b_now.contains(mx, my));
                 d2d.draw_button_alpha(b_now, 8.0, h_now, ButtonStyle::Default, if is_en { "Line is now" } else { "Строка сейчас" }, FontKind::Badge, panel_alpha);
                 ui.hit_zones.push((805, b_now, HitAction::LyricsAlignNow));
 
-                let b_auto = RectF::new((sync_r.right - 102.0).max(b_now.right + 126.0), sync_r.top + 2.0, sync_r.right, sync_r.bottom - 2.0);
-                let b_tap = RectF::new(b_now.right + 6.0, sync_r.top + 2.0, b_auto.left - 6.0, sync_r.bottom - 2.0);
-                if b_tap.width() >= 70.0 {
+                let auto_w = if tight_sync { 84.0 } else { 102.0 };
+                let b_auto_l = (sync_r.right - auto_w).max(b_now.right + 6.0);
+                let b_auto = RectF::new(b_auto_l, sync_r.top + 2.0, sync_r.right.max(b_auto_l + 60.0), sync_r.bottom - 2.0);
+                let b_tap = RectF::new(b_now.right + 5.0, sync_r.top + 2.0, b_auto.left - 5.0, sync_r.bottom - 2.0);
+                if b_tap.width() >= 64.0 {
                     let h_tap = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 806, b_tap.contains(mx, my));
-                    d2d.draw_button_alpha(b_tap, 8.0, h_tap, ButtonStyle::Default, if is_en { "Tap w/ Space" } else { "Отбить пробелом" }, FontKind::Badge, panel_alpha);
+                    let tap_lbl = if b_tap.width() < 105.0 {
+                        if is_en { "Tap" } else { "Пробел" }
+                    } else if is_en {
+                        "Tap w/ Space"
+                    } else {
+                        "Отбить пробелом"
+                    };
+                    d2d.draw_button_alpha(b_tap, 8.0, h_tap, ButtonStyle::Default, tap_lbl, FontKind::Badge, panel_alpha);
                     ui.hit_zones.push((806, b_tap, HitAction::LyricsToggleTapSync));
                 }
-                let h_auto = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 807, b_auto.contains(mx, my));
-                let auto_lbl = if ui.sync_busy {
-                    if is_en { "Syncing…" } else { "Синхр…" }
-                } else if is_en {
-                    "Auto-sync"
-                } else {
-                    "Авто-синхр"
-                };
-                d2d.draw_button_alpha(b_auto, 8.0, h_auto, ButtonStyle::SoftActive, auto_lbl, FontKind::Badge, panel_alpha);
-                ui.hit_zones.push((807, b_auto, HitAction::LyricsAutoSync));
+                if b_auto.right <= sync_r.right + 1.0 && b_auto.width() >= 56.0 {
+                    let h_auto = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 807, b_auto.contains(mx, my));
+                    let auto_lbl = if ui.sync_busy {
+                        if is_en { "Syncing…" } else { "Синхр…" }
+                    } else if is_en {
+                        "Auto-sync"
+                    } else {
+                        "Авто-синхр"
+                    };
+                    d2d.draw_button_alpha(b_auto, 8.0, h_auto, ButtonStyle::SoftActive, auto_lbl, FontKind::Badge, panel_alpha);
+                    ui.hit_zones.push((807, b_auto, HitAction::LyricsAutoSync));
+                }
             }
 
             let lines_box = RectF::new(lbox.left, lbox.top + 74.0, lbox.right, lbox.bottom);
@@ -10795,7 +11247,7 @@ fn paint_lyrics_panel(
                         lyr_text_r,
                         FontKind::SemiBold,
                         true,
-                        &ui.lyric_edit_cur,
+                        &mut ui.lyric_edit_cur,
                         ui.caret_blink_t,
                         rgba(255, 255, 255, panel_alpha),
                         rgba(160, 160, 175, 0.7 * panel_alpha),
@@ -10883,10 +11335,14 @@ fn paint_lyrics_panel(
         if ui.current_idx.is_some() {
             paint_lyrics_mode_switch(d2d, ui, lbox.left + 8.0, lbox.top + 6.0, lbox.top + 32.0, mx, my, lyr_alpha);
             let cx = (lbox.left + lbox.right) * 0.5;
-            let b_find = RectF::new(cx - 266.0, cy + 8.0, cx - 126.0, cy + 40.0);
-            let b_retry = RectF::new(cx - 118.0, cy + 8.0, cx - 2.0, cy + 40.0);
-            let b_auto = RectF::new(cx + 6.0, cy + 8.0, cx + 148.0, cy + 40.0);
-            let b_add = RectF::new(cx + 156.0, cy + 8.0, cx + 266.0, cy + 40.0);
+            let total_w = (lbox.width() - 24.0).clamp(340.0, 532.0);
+            let gap_b = 8.0;
+            let bw = ((total_w - gap_b * 3.0) / 4.0).max(78.0);
+            let sx = cx - (bw * 4.0 + gap_b * 3.0) * 0.5;
+            let b_find = RectF::new(sx, cy + 8.0, sx + bw, cy + 40.0);
+            let b_retry = RectF::new(b_find.right + gap_b, cy + 8.0, b_find.right + gap_b + bw, cy + 40.0);
+            let b_auto = RectF::new(b_retry.right + gap_b, cy + 8.0, b_retry.right + gap_b + bw, cy + 40.0);
+            let b_add = RectF::new(b_auto.right + gap_b, cy + 8.0, b_auto.right + gap_b + bw, cy + 40.0);
             let hf = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 790, b_find.contains(mx, my));
             let hr = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 793, b_retry.contains(mx, my));
             let ha = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 807, b_auto.contains(mx, my));
@@ -11284,6 +11740,11 @@ fn paint_settings_panel(
     ui.bg_fill_vpill_e_slider_rect = zero_r;
     ui.eq_intensity_slider_rect = zero_r;
     ui.eq_preview_rect = zero_r;
+    ui.preview_body_rect = zero_r;
+    ui.preview_seek_rect = zero_r;
+    ui.preview_vol_rect = zero_r;
+    ui.preview_hit_zones.clear();
+    ui.preview_book_card_rects = [None; 5];
 
     let is_en = ui.state.language.is_en();
     let rooms_h = 44.0;
@@ -11435,13 +11896,18 @@ fn paint_settings_panel(
 
             // 2. Текст + Повтор интро
             let r2_y = cp.top + 96.0;
-            let b_rep = RectF::new(cp.right - 88.0, r2_y, cp.right - 14.0, r2_y + 30.0);
-            let b_eq = RectF::new(b_rep.left - 104.0, r2_y, b_rep.left - 6.0, r2_y + 30.0);
-            let b_bl_on = RectF::new(b_eq.left - 122.0, r2_y, b_eq.left - 6.0, r2_y + 30.0);
-            let b_bl_off = RectF::new(b_bl_on.left - 84.0, r2_y, b_bl_on.left - 6.0, r2_y + 30.0);
+            let tight_r2 = cp.width() < 540.0;
+            let w_rep = if tight_r2 { 64.0 } else { 74.0 };
+            let w_eq = if tight_r2 { 78.0 } else { 98.0 };
+            let w_bl_on = if tight_r2 { 92.0 } else { 116.0 };
+            let w_bl_off = if tight_r2 { 68.0 } else { 78.0 };
+            let b_rep = RectF::new(cp.right - 14.0 - w_rep, r2_y, cp.right - 14.0, r2_y + 30.0);
+            let b_eq = RectF::new(b_rep.left - 5.0 - w_eq, r2_y, b_rep.left - 5.0, r2_y + 30.0);
+            let b_bl_on = RectF::new(b_eq.left - 5.0 - w_bl_on, r2_y, b_eq.left - 5.0, r2_y + 30.0);
+            let b_bl_off = RectF::new(b_bl_on.left - 5.0 - w_bl_off, r2_y, b_bl_on.left - 5.0, r2_y + 30.0);
             d2d.draw_text(
                 if is_en { "Pill text" } else { "Текст в пилюле" },
-                RectF::new(cp.left + 16.0, r2_y, (b_bl_off.left - 8.0).max(cp.left + 120.0), r2_y + 30.0),
+                RectF::new(cp.left + 16.0, r2_y, (b_bl_off.left - 8.0).max(cp.left + 84.0), r2_y + 30.0),
                 FontKind::SemiBold,
                 with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
                 HAlign::Left,
@@ -11540,9 +12006,9 @@ fn paint_settings_panel(
                 if let Some(cb) = ir.intersect(list_r) { ui.hit_zones.push((864 + ii as u64, cb, HitAction::SetPillTitleIntroSecs(*ival))); }
             }
 
-            // 4. Smooth Subtitles (плавная смена титров)
+            // 4. Плавные субтитры (плавная смена титров)
             let r4_y = cp.top + 238.0;
-            d2d.draw_text(if is_en { "Smooth Subtitles (line slide)" } else { "Smooth Subtitles (сдвиг строк)" }, RectF::new(cp.left + 16.0, r4_y, cp.left + 260.0, r4_y + 28.0), FontKind::SemiBold, with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha), HAlign::Left);
+            d2d.draw_text(if is_en { "Smooth Subtitles (line slide)" } else { "Плавные субтитры (сдвиг строк)" }, RectF::new(cp.left + 16.0, r4_y, (cp.right - 304.0).max(cp.left + 160.0), r4_y + 28.0), FontKind::SemiBold, with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha), HAlign::Left);
             let bs_off = RectF::new(cp.right - 296.0, r4_y, cp.right - 206.0, r4_y + 28.0);
             let bs_up = RectF::new(cp.right - 198.0, r4_y, cp.right - 108.0, r4_y + 28.0);
             let bs_dn = RectF::new(cp.right - 100.0, r4_y, cp.right - 14.0, r4_y + 28.0);
@@ -11964,13 +12430,7 @@ fn paint_settings_panel(
 
             // 7. Цвет контура прогресса вокруг точки
             let r8_y = cd.top + 394.0;
-            d2d.draw_text(
-                if is_en { "Progress ring color" } else { "Цвет контура прогресса" },
-                RectF::new(cd.left + 16.0, r8_y, cd.left + 210.0, r8_y + 28.0),
-                FontKind::SemiBold,
-                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
-                HAlign::Left,
-            );
+            let b_pick_ring = RectF::new(cd.right - 92.0, r8_y, cd.right - 16.0, r8_y + 28.0);
             let ring_swatches: [[u8; 3]; 7] = [
                 [14, 14, 18],
                 [248, 248, 252],
@@ -11980,17 +12440,26 @@ fn paint_settings_panel(
                 [74, 222, 128],
                 [250, 198, 68],
             ];
-            let rsw_sz = 24.0;
-            let rsw_gap = 8.0;
-            let rsw_start = cd.left + 216.0;
+            let rsw_sz = 22.0;
+            let rsw_avail = (b_pick_ring.left - 10.0 - (cd.left + 176.0)).max(168.0);
+            let rsw_gap = ((rsw_avail - rsw_sz * 7.0) / 6.0).clamp(3.0, 8.0);
+            let rsw_total = rsw_sz * 7.0 + rsw_gap * 6.0;
+            let rsw_start = (b_pick_ring.left - 10.0 - rsw_total).max(cd.left + 166.0);
+            d2d.draw_text(
+                if is_en { "Progress ring color" } else { "Цвет контура прогресса" },
+                RectF::new(cd.left + 16.0, r8_y, (rsw_start - 8.0).max(cd.left + 120.0), r8_y + 28.0),
+                FontKind::SemiBold,
+                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
+                HAlign::Left,
+            );
             for (rsi, &rcol) in ring_swatches.iter().enumerate() {
                 let rsx = rsw_start + rsi as f32 * (rsw_sz + rsw_gap);
-                let rsr = RectF::new(rsx, r8_y + 2.0, rsx + rsw_sz, r8_y + 2.0 + rsw_sz);
+                let rsr = RectF::new(rsx, r8_y + 3.0, rsx + rsw_sz, r8_y + 3.0 + rsw_sz);
                 let rcx = (rsr.left + rsr.right) * 0.5;
                 let rcy = (rsr.top + rsr.bottom) * 0.5;
                 let active = ui.state.pill_dot_ring_color == rcol;
                 let h_rsw = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8950 + rsi as u64, rsr.contains(mx, my));
-                let r_rad = 10.5 + 1.5 * h_rsw;
+                let r_rad = 9.5 + 1.5 * h_rsw;
                 d2d.fill_circle(rcx, rcy, r_rad, rgba(rcol[0], rcol[1], rcol[2], room_alpha));
                 if active {
                     d2d.draw_circle(rcx, rcy, r_rad + 2.2, rgba(255, 255, 255, 0.95 * room_alpha), 2.0);
@@ -12001,7 +12470,6 @@ fn paint_settings_panel(
                     ui.hit_zones.push((8950 + rsi as u64, cb, HitAction::SetPillDotRingColor(rcol)));
                 }
             }
-            let b_pick_ring = RectF::new(cd.right - 104.0, r8_y, cd.right - 16.0, r8_y + 28.0);
             let h_pr = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8957, b_pick_ring.contains(mx, my));
             d2d.draw_button_alpha(
                 b_pick_ring,
@@ -12184,9 +12652,11 @@ fn paint_settings_panel(
             d2d.draw_line((cl.left + 14.0, cl.top + 44.0), (cl.right - 14.0, cl.top + 44.0), rgba(255, 255, 255, 0.08 * room_alpha), 1.0);
 
             let ly = cl.top + 56.0;
-            let b_ru = RectF::new(cl.left + 16.0, ly, cl.left + 136.0, ly + 32.0);
-            let b_en = RectF::new(cl.left + 144.0, ly, cl.left + 264.0, ly + 32.0);
-            let b_wel = RectF::new(cl.right - 224.0, ly, cl.right - 16.0, ly + 32.0);
+            let wel_w = (cl.width() - 32.0 - 208.0).clamp(150.0, 208.0);
+            let lang_w = ((cl.width() - 32.0 - wel_w - 20.0) * 0.5).clamp(84.0, 120.0);
+            let b_ru = RectF::new(cl.left + 16.0, ly, cl.left + 16.0 + lang_w, ly + 32.0);
+            let b_en = RectF::new(b_ru.right + 8.0, ly, b_ru.right + 8.0 + lang_w, ly + 32.0);
+            let b_wel = RectF::new(cl.right - 16.0 - wel_w, ly, cl.right - 16.0, ly + 32.0);
             let h_ru = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 836, b_ru.contains(mx, my));
             let h_en = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 837, b_en.contains(mx, my));
             let h_wel = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 838, b_wel.contains(mx, my));
@@ -12235,8 +12705,8 @@ fn paint_settings_panel(
                 } else {
                     "Сообщить об ошибке, предложить идею и прикрепить фото"
                 },
-                RectF::new(cfb.left + 16.0, cfb.top + 56.0, cfb.right - 236.0, cfb.top + 88.0),
-                FontKind::Small,
+                RectF::new(cfb.left + 16.0, cfb.top + 52.0, cfb.right - 236.0, cfb.top + 92.0),
+                FontKind::SmallWrap,
                 with_alpha_helper(COLOR_MUTED, 0.90 * room_alpha),
                 HAlign::Left,
             );
@@ -12332,11 +12802,11 @@ fn paint_settings_panel(
                 with_alpha_helper(COLOR_MUTED, 0.90 * room_alpha)
             };
 
-            let text_bottom = if ui.update_downloading { cup.top + 86.0 } else { cup.top + 106.0 };
+            let text_bottom = if ui.update_downloading { cup.top + 88.0 } else { cup.top + 112.0 };
             d2d.draw_text(
                 &up_status_txt,
-                RectF::new(cup.left + 16.0, cup.top + 54.0, cup.right - 236.0, text_bottom),
-                FontKind::Small,
+                RectF::new(cup.left + 16.0, cup.top + 52.0, cup.right - 236.0, text_bottom),
+                FontKind::SmallWrap,
                 up_status_col,
                 HAlign::Left,
             );
@@ -12411,7 +12881,7 @@ fn paint_settings_panel(
                 HAlign::Left,
             );
             d2d.draw_text(
-                if is_en { "Color, Dim & Blur" } else { "Цвет, обои, затемнение и размытие" },
+                if is_en { "Color, Photo, Dim & Blur" } else { "Цвет, обои, затемнение и размытие" },
                 RectF::new(c1.right - 260.0, c1.top + 13.0, c1.right - 16.0, c1.top + 35.0),
                 FontKind::Small,
                 with_alpha_helper(COLOR_MUTED, 0.85 * room_alpha),
@@ -12421,13 +12891,7 @@ fn paint_settings_panel(
 
             // Ряд 1: цветные кружки-пресеты + "Свой цвет..."
             let sw_y = c1.top + 56.0;
-            d2d.draw_text(
-                if is_en { "Backdrop color" } else { "Цвет фона" },
-                RectF::new(c1.left + 16.0, sw_y, c1.left + 160.0, sw_y + 32.0),
-                FontKind::SemiBold,
-                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
-                HAlign::Left,
-            );
+            let b_pick_col = RectF::new(c1.right - 116.0, sw_y + 1.0, c1.right - 16.0, sw_y + 31.0);
             let swatches: [[u8; 3]; 9] = [
                 [9, 9, 11],
                 [14, 28, 62],
@@ -12439,20 +12903,29 @@ fn paint_settings_panel(
                 [64, 20, 82],
                 [14, 52, 68],
             ];
-            let sw_sz = 26.0;
-            let sw_gap = 8.0;
-            let sw_start_x = c1.left + 164.0;
+            let sw_avail = (b_pick_col.left - 10.0 - (c1.left + 114.0)).max(210.0);
+            let sw_sz = if sw_avail < 270.0 { 22.0 } else { 25.0 };
+            let sw_gap = ((sw_avail - sw_sz * 9.0) / 8.0).clamp(3.0, 8.0);
+            let sw_total = sw_sz * 9.0 + sw_gap * 8.0;
+            let sw_start_x = (b_pick_col.left - 10.0 - sw_total).max(c1.left + 108.0);
+            d2d.draw_text(
+                if is_en { "Backdrop color" } else { "Цвет фона" },
+                RectF::new(c1.left + 16.0, sw_y, (sw_start_x - 8.0).max(c1.left + 88.0), sw_y + 32.0),
+                FontKind::SemiBold,
+                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
+                HAlign::Left,
+            );
             for (si, &scol) in swatches.iter().enumerate() {
                 let sx = sw_start_x + si as f32 * (sw_sz + sw_gap);
-                let sr = RectF::new(sx, sw_y + 3.0, sx + sw_sz, sw_y + 3.0 + sw_sz);
+                let sr = RectF::new(sx, sw_y + (32.0 - sw_sz) * 0.5, sx + sw_sz, sw_y + (32.0 + sw_sz) * 0.5);
                 let cx = (sr.left + sr.right) * 0.5;
                 let cy = (sr.top + sr.bottom) * 0.5;
                 let active = ui.state.bg_color == scol;
                 let h_sw = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 930 + si as u64, sr.contains(mx, my));
-                let r_rad = 12.0 + 1.5 * h_sw;
+                let r_rad = (sw_sz * 0.46) + 1.4 * h_sw;
                 d2d.fill_circle(cx, cy, r_rad, rgba(scol[0], scol[1], scol[2], room_alpha));
                 if active {
-                    d2d.draw_circle(cx, cy, r_rad + 2.5, rgba(255, 255, 255, 0.95 * room_alpha), 2.0);
+                    d2d.draw_circle(cx, cy, r_rad + 2.3, rgba(255, 255, 255, 0.95 * room_alpha), 2.0);
                 } else {
                     d2d.draw_circle(cx, cy, r_rad, rgba(255, 255, 255, (0.20 + 0.40 * h_sw) * room_alpha), 1.2);
                 }
@@ -12460,7 +12933,6 @@ fn paint_settings_panel(
                     ui.hit_zones.push((930 + si as u64, cb, HitAction::SetBgColor(scol)));
                 }
             }
-            let b_pick_col = RectF::new(c1.right - 134.0, sw_y + 1.0, c1.right - 16.0, sw_y + 31.0);
             let h_pc = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 939, b_pick_col.contains(mx, my));
             d2d.draw_button_alpha(
                 b_pick_col,
@@ -12800,7 +13272,7 @@ fn paint_settings_panel(
                 nm_text_r,
                 FontKind::Regular,
                 ui.app_name_focused,
-                &ui.app_name_cur,
+                &mut ui.app_name_cur,
                 ui.caret_blink_t,
                 with_alpha_helper(COLOR_TEXT, room_alpha),
                 with_alpha_helper(COLOR_MUTED, 0.7 * room_alpha),
@@ -12986,13 +13458,11 @@ fn paint_settings_panel(
             // Палитра кисточки (только в режиме CustomBrush)
             let mut next_y = prev_r.bottom + 14.0;
             if ui.state.eq_color_mode == EqColorMode::CustomBrush {
-                d2d.draw_text(
-                    if is_en { "Brush color" } else { "Цвет кисти" },
-                    RectF::new(c3.left + 16.0, next_y, c3.left + 116.0, next_y + 28.0),
-                    FontKind::SemiBold,
-                    with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
-                    HAlign::Left,
-                );
+                let tight_br = c3.width() < 560.0;
+                let w_rst_b = if tight_br { 58.0 } else { 78.0 };
+                let w_pick_b = if tight_br { 76.0 } else { 106.0 };
+                let b_rst_br = RectF::new(c3.right - 16.0 - w_rst_b, next_y + 1.0, c3.right - 16.0, next_y + 27.0);
+                let b_pick_br = RectF::new(b_rst_br.left - 6.0 - w_pick_b, next_y + 1.0, b_rst_br.left - 6.0, next_y + 27.0);
                 let brush_swatches: [[u8; 3]; 9] = [
                     [255, 68, 136],
                     [255, 118, 60],
@@ -13004,19 +13474,30 @@ fn paint_settings_panel(
                     [255, 92, 228],
                     [250, 250, 255],
                 ];
-                let bsz = 22.0;
-                let bgap = 7.0;
+                let lbl_end = c3.left + if tight_br { 86.0 } else { 112.0 };
+                let br_avail = (b_pick_br.left - 8.0 - lbl_end).max(168.0);
+                let bsz = if br_avail < 215.0 { 18.0 } else { 22.0 };
+                let bgap = ((br_avail - bsz * 9.0) / 8.0).clamp(2.5, 7.0);
+                let br_total = bsz * 9.0 + bgap * 8.0;
+                let br_start_x = (b_pick_br.left - 8.0 - br_total).max(lbl_end);
+                d2d.draw_text(
+                    if is_en { "Brush color" } else { "Цвет кисти" },
+                    RectF::new(c3.left + 16.0, next_y, (br_start_x - 6.0).max(c3.left + 72.0), next_y + 28.0),
+                    FontKind::SemiBold,
+                    with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
+                    HAlign::Left,
+                );
                 for (bi, &bcol) in brush_swatches.iter().enumerate() {
-                    let bx = c3.left + 120.0 + bi as f32 * (bsz + bgap);
-                    let br = RectF::new(bx, next_y + 3.0, bx + bsz, next_y + 3.0 + bsz);
+                    let bx = br_start_x + bi as f32 * (bsz + bgap);
+                    let br = RectF::new(bx, next_y + (28.0 - bsz) * 0.5, bx + bsz, next_y + (28.0 + bsz) * 0.5);
                     let cx = (br.left + br.right) * 0.5;
                     let cy = (br.top + br.bottom) * 0.5;
                     let active = ui.eq_brush_color == bcol;
                     let hb = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 970 + bi as u64, br.contains(mx, my));
-                    let rr = 10.0 + 1.5 * hb;
+                    let rr = (bsz * 0.45) + 1.4 * hb;
                     d2d.fill_circle(cx, cy, rr, rgba(bcol[0], bcol[1], bcol[2], room_alpha));
                     if active {
-                        d2d.draw_circle(cx, cy, rr + 2.2, rgba(255, 255, 255, 0.96 * room_alpha), 2.0);
+                        d2d.draw_circle(cx, cy, rr + 2.0, rgba(255, 255, 255, 0.96 * room_alpha), 2.0);
                     } else {
                         d2d.draw_circle(cx, cy, rr, rgba(255, 255, 255, (0.22 + 0.35 * hb) * room_alpha), 1.0);
                     }
@@ -13024,8 +13505,6 @@ fn paint_settings_panel(
                         ui.hit_zones.push((970 + bi as u64, cb, HitAction::SetEqBrushColor(bcol)));
                     }
                 }
-                let b_pick_br = RectF::new(c3.right - 208.0, next_y + 1.0, c3.right - 102.0, next_y + 27.0);
-                let b_rst_br = RectF::new(c3.right - 94.0, next_y + 1.0, c3.right - 16.0, next_y + 27.0);
                 let hpb = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 980, b_pick_br.contains(mx, my));
                 let hrb = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 981, b_rst_br.contains(mx, my));
                 d2d.draw_button_alpha(b_pick_br, 7.0, hpb, ButtonStyle::Default, if is_en { "Custom…" } else { "Палитра…" }, FontKind::Badge, room_alpha);
@@ -13186,6 +13665,7 @@ unsafe fn pick_folder_dialog(hwnd: HWND) -> Option<PathBuf> {
     }
     let mut buf = [0u16; 520];
     let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+    CoTaskMemFree(pidl as *mut _);
     if ok == 0 {
         return None;
     }
@@ -13294,11 +13774,11 @@ unsafe fn show_tray_menu(hwnd: HWND, ui: &UiState) {
     });
     let s_next = wide(if is_en { "Next track" } else { "Следующий трек" });
     let s_pill = wide(if pill_vis {
-        if is_en { "Hide pill" } else { "Скрыть таблетку" }
+        if is_en { "Hide pill" } else { "Скрыть пилюлю" }
     } else if is_en {
         "Show pill"
     } else {
-        "Показать таблетку"
+        "Показать пилюлю"
     });
     let s_exit = wide(if is_en { "Exit (stop music)" } else { "Выход (остановить музыку)" });
 
@@ -13389,17 +13869,17 @@ fn paint_online_panel(d2d: &D2DContext, ui: &mut UiState, mx: f32, my: f32) {
         text_r,
         FontKind::Regular,
         ui.online_search_focused,
-        &ui.online_cur,
+        &mut ui.online_cur,
         ui.caret_blink_t,
         COLOR_TEXT,
         COLOR_FAINT,
     );
+    ui.hit_zones.push((9001, box_r, HitAction::OnlineSearchBox));
     if !ui.online_query.is_empty() {
         let clr_r = RectF::new(box_r.right - 24.0, box_r.top + 4.0, box_r.right - 4.0, box_r.bottom - 4.0);
         d2d.draw_icon_close((clr_r.left + clr_r.right) * 0.5, (clr_r.top + clr_r.bottom) * 0.5, 5.2, COLOR_MUTED);
         ui.hit_zones.push((9002, clr_r, HitAction::OnlineClearSearch));
     }
-    ui.hit_zones.push((9001, box_r, HitAction::OnlineSearchBox));
 
     let h_go = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9003, btn_go.contains(mx, my));
     d2d.draw_button(btn_go, 9.0, h_go, ButtonStyle::Accent, if is_en { "Search" } else { "Найти" }, FontKind::SemiBold);
@@ -13408,7 +13888,7 @@ fn paint_online_panel(d2d: &D2DContext, ui: &mut UiState, mx: f32, my: f32) {
     // 4 столбика: MP3-Каталог, YouTube, SoundCloud, Субтитры (LRC)
     let cols_top = content_top + 42.0;
     let gap = 8.0;
-    let col_w = ((lr.width() - gap * 3.0) / 4.0).max(110.0);
+    let col_w = ((lr.width() - gap * 3.0) / 4.0).max(80.0);
     let hdr_h = 28.0;
     let card_h = 248.0;
     let card_gap = 8.0;
@@ -13838,17 +14318,17 @@ fn paint_online_import_panel(
         text_r,
         FontKind::Small,
         ui.import_url_focused,
-        &ui.import_cur,
+        &mut ui.import_cur,
         ui.caret_blink_t,
         COLOR_TEXT,
         COLOR_FAINT,
     );
+    ui.hit_zones.push((9092, box_r, HitAction::ImportUrlBox));
     if !ui.import_url.is_empty() {
         let clr_r = RectF::new(box_r.right - 24.0, box_r.top + 4.0, box_r.right - 4.0, box_r.bottom - 4.0);
         d2d.draw_icon_close((clr_r.left + clr_r.right) * 0.5, (clr_r.top + clr_r.bottom) * 0.5, 5.2, COLOR_MUTED);
         ui.hit_zones.push((9095, clr_r, HitAction::ImportClearUrl));
     }
-    ui.hit_zones.push((9092, box_r, HitAction::ImportUrlBox));
 
     let hp = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9093, btn_paste.contains(mx, my));
     let hf = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9094, btn_fetch.contains(mx, my));
@@ -14138,6 +14618,7 @@ unsafe fn write_clipboard_text(text: &str) {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
+    use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_UNICODETEXT: u32 = 13;
 
@@ -14153,7 +14634,11 @@ unsafe fn write_clipboard_text(text: &str) {
         if !dst.is_null() {
             ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
             GlobalUnlock(hmem);
-            SetClipboardData(CF_UNICODETEXT, hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+            }
+        } else {
+            GlobalFree(hmem);
         }
     }
     CloseClipboard();
@@ -14222,7 +14707,7 @@ impl UiState {
                 if is_dbl_text {
                     self.feedback_title_cur.select_all(&self.feedback_title);
                 } else if let Some(ref d2d) = self.d2d {
-                    let rel_x = mx - self.feedback_title_rect.left;
+                    let rel_x = mx - self.feedback_title_rect.left + self.feedback_title_cur.scroll_x;
                     self.feedback_title_cur.set_from_click_x(d2d, &self.feedback_title, FontKind::Regular, rel_x);
                 }
             }
@@ -14232,7 +14717,7 @@ impl UiState {
                 if is_dbl_text {
                     self.feedback_body_cur.select_all(&self.feedback_body);
                 } else if let Some(ref d2d) = self.d2d {
-                    let rel_x = mx - self.feedback_body_rect.left;
+                    let rel_x = mx - self.feedback_body_rect.left + self.feedback_body_cur.scroll_x;
                     self.feedback_body_cur.set_from_click_x(d2d, &self.feedback_body, FontKind::Small, rel_x);
                 }
             }
@@ -14243,13 +14728,33 @@ impl UiState {
                     } else {
                         "Прикрепить скриншот или фото"
                     };
-                    if let Some(path) = unsafe { pick_image_dialog_titled(hwnd, title) } {
-                        let bmp = fs::read(&path)
-                            .ok()
-                            .and_then(|bytes| metadata::decode_cover_bgra(&bytes, 128))
-                            .and_then(|(w, h, bgra)| self.d2d.as_ref().and_then(|d| d.create_bitmap_bgra(w, h, &bgra)));
+                    self.modal_dialog_open = true;
+                    let picked = unsafe { pick_image_dialog_titled(hwnd, title) };
+                    if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } == 0 {
+                        return;
+                    }
+                    self.modal_dialog_open = false;
+                    if let Some(path) = picked {
+                        let has_target = self
+                            .d2d
+                            .as_ref()
+                            .and_then(|d| d.target.as_ref())
+                            .is_some();
+                        let thumb = if !has_target {
+                            FeedbackThumb::Pending
+                        } else {
+                            match fs::read(&path)
+                                .ok()
+                                .and_then(|bytes| metadata::decode_cover_bgra(&bytes, 128))
+                                .and_then(|(w, h, bgra)| {
+                                    self.d2d.as_ref().and_then(|d| d.create_bitmap_bgra(w, h, &bgra))
+                                }) {
+                                Some(bmp) => FeedbackThumb::Loaded(bmp),
+                                None => FeedbackThumb::Failed,
+                            }
+                        };
                         self.feedback_photos.push(path);
-                        self.feedback_thumbs.push(bmp);
+                        self.feedback_thumbs.push(thumb);
                         self.feedback_status = None;
                     }
                 }
@@ -14292,17 +14797,20 @@ fn paint_feedback_modal(
     let scale = 0.94 + 0.06 * e;
     let is_en = ui.state.language.is_en();
 
-    // Ensure bitmaps for attached photos exist if D2D context recreated
+    // Ensure bitmaps for attached photos exist if D2D context recreated (don't retry failed files)
     for idx in 0..ui.feedback_photos.len() {
         if idx >= ui.feedback_thumbs.len() {
-            ui.feedback_thumbs.push(None);
+            ui.feedback_thumbs.push(FeedbackThumb::Pending);
         }
-        if ui.feedback_thumbs[idx].is_none() {
-            if let Ok(bytes) = fs::read(&ui.feedback_photos[idx]) {
-                if let Some((bw, bh, bgra)) = metadata::decode_cover_bgra(&bytes, 128) {
-                    ui.feedback_thumbs[idx] = d2d.create_bitmap_bgra(bw, bh, &bgra);
-                }
-            }
+        if matches!(ui.feedback_thumbs[idx], FeedbackThumb::Pending) {
+            ui.feedback_thumbs[idx] = match fs::read(&ui.feedback_photos[idx])
+                .ok()
+                .and_then(|bytes| metadata::decode_cover_bgra(&bytes, 128))
+                .and_then(|(bw, bh, bgra)| d2d.create_bitmap_bgra(bw, bh, &bgra))
+            {
+                Some(bmp) => FeedbackThumb::Loaded(bmp),
+                None => FeedbackThumb::Failed,
+            };
         }
     }
 
@@ -14357,7 +14865,7 @@ fn paint_feedback_modal(
     );
 
     let b_close = RectF::new(inner_r - 30.0, modal.top + 16.0, inner_r, modal.top + 46.0);
-    let h_close = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 970, b_close.contains(mx, my));
+    let h_close = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9402, b_close.contains(mx, my));
     d2d.fill_round_rect(b_close, 8.0, rgba(255, 255, 255, (0.04 + 0.12 * h_close) * e));
     d2d.draw_icon_close((b_close.left + b_close.right) * 0.5, (b_close.top + b_close.bottom) * 0.5, 6.0, rgba(220, 222, 234, e));
 
@@ -14374,7 +14882,7 @@ fn paint_feedback_modal(
     for (ci, &(k, lbl)) in cats.iter().enumerate() {
         let x = inner_l + ci as f32 * (cat_w + cat_gap);
         let cr = RectF::new(x, cat_y, x + cat_w, cat_y + 30.0);
-        let hc = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 971 + ci as u64, cr.contains(mx, my));
+        let hc = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9403 + ci as u64, cr.contains(mx, my));
         let active = ui.feedback_kind == k;
         d2d.draw_button_alpha(
             cr,
@@ -14385,7 +14893,7 @@ fn paint_feedback_modal(
             FontKind::Badge,
             e,
         );
-        cat_hits.push((971 + ci as u64, cr, HitAction::FeedbackSetKind(k)));
+        cat_hits.push((9403 + ci as u64, cr, HitAction::FeedbackSetKind(k)));
     }
 
     // Title box
@@ -14398,7 +14906,7 @@ fn paint_feedback_modal(
         HAlign::Left,
     );
     let title_box = RectF::new(inner_l, t_lbl_y + 20.0, inner_r, t_lbl_y + 56.0);
-    let h_title = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 974, title_box.contains(mx, my));
+    let h_title = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9406, title_box.contains(mx, my));
     let t_brd = if ui.feedback_focus == 1 {
         rgba(245, 245, 255, e)
     } else {
@@ -14415,7 +14923,7 @@ fn paint_feedback_modal(
         title_text_r,
         FontKind::Regular,
         ui.feedback_focus == 1,
-        &ui.feedback_title_cur,
+        &mut ui.feedback_title_cur,
         ui.caret_blink_t,
         rgba(248, 248, 252, e),
         rgba(130, 134, 150, 0.78 * e),
@@ -14431,7 +14939,7 @@ fn paint_feedback_modal(
         HAlign::Left,
     );
     let body_box = RectF::new(inner_l, b_lbl_y + 20.0, inner_r, b_lbl_y + 58.0);
-    let h_body = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 975, body_box.contains(mx, my));
+    let h_body = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9407, body_box.contains(mx, my));
     let b_brd = if ui.feedback_focus == 2 {
         rgba(245, 245, 255, e)
     } else {
@@ -14448,7 +14956,7 @@ fn paint_feedback_modal(
         body_text_r,
         FontKind::Small,
         ui.feedback_focus == 2,
-        &ui.feedback_body_cur,
+        &mut ui.feedback_body_cur,
         ui.caret_blink_t,
         rgba(248, 248, 252, e),
         rgba(130, 134, 150, 0.78 * e),
@@ -14472,7 +14980,7 @@ fn paint_feedback_modal(
 
     let b_attach = RectF::new(ph_box.right - 146.0, ph_box.top + 7.0, ph_box.right - 10.0, ph_box.top + 33.0);
     let can_attach = ui.feedback_photos.len() < 4;
-    let h_att = can_attach.then(|| hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 976, b_attach.contains(mx, my))).unwrap_or(0.0);
+    let h_att = can_attach.then(|| hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9408, b_attach.contains(mx, my))).unwrap_or(0.0);
     if can_attach {
         d2d.draw_button_alpha(
             b_attach,
@@ -14487,7 +14995,7 @@ fn paint_feedback_modal(
     let b_folder = RectF::new(b_attach.left - 116.0, ph_box.top + 7.0, b_attach.left - 8.0, ph_box.top + 33.0);
     let show_folder = !ui.feedback_photos.is_empty();
     if show_folder {
-        let h_fld = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 977, b_folder.contains(mx, my));
+        let h_fld = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9409, b_folder.contains(mx, my));
         d2d.draw_button_alpha(
             b_folder,
             8.0,
@@ -14519,7 +15027,7 @@ fn paint_feedback_modal(
         for idx in 0..ui.feedback_photos.len().min(4) {
             let tx = ph_box.left + 12.0 + idx as f32 * (tw + 10.0);
             let tr = RectF::new(tx, ty, tx + tw, ty + th);
-            if let Some(Some(bmp)) = ui.feedback_thumbs.get(idx) {
+            if let Some(FeedbackThumb::Loaded(bmp)) = ui.feedback_thumbs.get(idx) {
                 d2d.draw_bitmap_cover_round(bmp, tr, 7.0, e);
             } else {
                 d2d.fill_round_rect(tr, 7.0, rgba(35, 36, 46, e));
@@ -14528,17 +15036,17 @@ fn paint_feedback_modal(
             d2d.draw_round_rect(tr, 7.0, rgba(255, 255, 255, 0.22 * e), 1.0);
 
             let rm = RectF::new(tr.right - 16.0, tr.top + 2.0, tr.right - 2.0, tr.top + 16.0);
-            let hr = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 980 + idx as u64, rm.contains(mx, my));
+            let hr = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9412 + idx as u64, rm.contains(mx, my));
             d2d.fill_round_rect(rm, 7.0, rgba(16, 16, 22, (0.78 + 0.18 * hr) * e));
             d2d.draw_icon_close((rm.left + rm.right) * 0.5, (rm.top + rm.bottom) * 0.5, 3.6, rgba(255, 220, 224, e));
-            photo_rm_hits.push((980 + idx as u64, rm, HitAction::FeedbackRemovePhoto(idx)));
+            photo_rm_hits.push((9412 + idx as u64, rm, HitAction::FeedbackRemovePhoto(idx)));
         }
     }
 
     // Bottom row: sysinfo toggle + Submit button
     let bot_y = ph_box.bottom + 14.0;
     let b_sys = RectF::new(inner_l, bot_y, inner_l + 232.0, bot_y + 34.0);
-    let h_sys = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 978, b_sys.contains(mx, my));
+    let h_sys = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9410, b_sys.contains(mx, my));
     d2d.draw_button_alpha(
         b_sys,
         9.0,
@@ -14556,7 +15064,7 @@ fn paint_feedback_modal(
     );
 
     let b_sub = RectF::new(inner_r - 208.0, bot_y, inner_r, bot_y + 34.0);
-    let h_sub = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 979, b_sub.contains(mx, my));
+    let h_sub = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9411, b_sub.contains(mx, my));
     d2d.draw_button_alpha(
         b_sub,
         10.0,
@@ -14590,25 +15098,25 @@ fn paint_feedback_modal(
     }
 
     ui.hit_zones.clear();
-    ui.hit_zones.push((968, RectF::new(0.0, 0.0, w, h), HitAction::CloseFeedbackModal));
-    ui.hit_zones.push((969, modal, HitAction::FeedbackModalNoop));
-    ui.hit_zones.push((970, b_close, HitAction::CloseFeedbackModal));
+    ui.hit_zones.push((9400, RectF::new(0.0, 0.0, w, h), HitAction::CloseFeedbackModal));
+    ui.hit_zones.push((9401, modal, HitAction::FeedbackModalNoop));
+    ui.hit_zones.push((9402, b_close, HitAction::CloseFeedbackModal));
     for h in cat_hits {
         ui.hit_zones.push(h);
     }
-    ui.hit_zones.push((974, title_box, HitAction::FeedbackFocusTitle));
-    ui.hit_zones.push((975, body_box, HitAction::FeedbackFocusBody));
+    ui.hit_zones.push((9406, title_box, HitAction::FeedbackFocusTitle));
+    ui.hit_zones.push((9407, body_box, HitAction::FeedbackFocusBody));
     if can_attach {
-        ui.hit_zones.push((976, b_attach, HitAction::FeedbackAttachPhoto));
+        ui.hit_zones.push((9408, b_attach, HitAction::FeedbackAttachPhoto));
     }
     if show_folder {
-        ui.hit_zones.push((977, b_folder, HitAction::FeedbackOpenPhotoFolder));
+        ui.hit_zones.push((9409, b_folder, HitAction::FeedbackOpenPhotoFolder));
     }
     for h in photo_rm_hits {
         ui.hit_zones.push(h);
     }
-    ui.hit_zones.push((978, b_sys, HitAction::FeedbackToggleSysInfo));
-    ui.hit_zones.push((979, b_sub, HitAction::FeedbackSubmit));
+    ui.hit_zones.push((9410, b_sys, HitAction::FeedbackToggleSysInfo));
+    ui.hit_zones.push((9411, b_sub, HitAction::FeedbackSubmit));
 }
 
 fn urlencode_component(s: &str) -> String {
@@ -14675,12 +15183,31 @@ fn submit_feedback(ui: &mut UiState) {
         ));
     }
 
-    let url = format!(
-        "https://github.com/dedpartizan/derzan-sound/issues/new?title={}&body={}&labels={}",
-        urlencode_component(&title_full),
-        urlencode_component(&body),
-        label
+    let enc_title = urlencode_component(&title_full);
+    let enc_body_full = urlencode_component(&body);
+    let prefix_url = format!(
+        "https://github.com/dedpartizan/derzan-sound/issues/new?title={enc_title}&labels={label}&body="
     );
+    let max_url_len = 1900usize;
+    let url = if prefix_url.len() + enc_body_full.len() <= max_url_len {
+        format!("{prefix_url}{enc_body_full}")
+    } else {
+        // Если текст слишком длинный для Windows ShellExecuteW URL — обрезаем аккуратно по символам
+        // и копируем полный текст в буфер (если нет прикреплённых фото, чтобы не перетереть фото)
+        if ui.feedback_photos.is_empty() {
+            unsafe { write_clipboard_text(&body) };
+        }
+        let budget = max_url_len.saturating_sub(prefix_url.len() + 24);
+        let mut trunc_body = String::new();
+        for ch in body.chars() {
+            let enc = urlencode_component(&ch.to_string());
+            if trunc_body.len() + enc.len() > budget {
+                break;
+            }
+            trunc_body.push_str(&enc);
+        }
+        format!("{prefix_url}{trunc_body}%E2%80%A6")
+    };
     unsafe { open_url_in_browser(&url) };
 
     ui.feedback_status = Some(if !ui.feedback_photos.is_empty() {
@@ -14713,6 +15240,7 @@ unsafe fn write_clipboard_files_and_dib(paths: &[PathBuf]) {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
+    use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_DIB: u32 = 8;
     const CF_HDROP: u32 = 15;
@@ -14757,13 +15285,20 @@ unsafe fn write_clipboard_files_and_dib(paths: &[PathBuf]) {
                 files_u16.len() * std::mem::size_of::<u16>(),
             );
             GlobalUnlock(h_drop);
-            SetClipboardData(CF_HDROP, h_drop);
+            if SetClipboardData(CF_HDROP, h_drop).is_null() {
+                GlobalFree(h_drop);
+            }
+        } else {
+            GlobalFree(h_drop);
         }
     }
 
     // 2. CF_DIB for first image so Ctrl+V works directly in GitHub / Chrome / Edge
     if let Some(first) = paths.first() {
-        if let Ok(img) = image::open(first) {
+        if let Ok(mut img) = image::open(first) {
+            if img.width() > 2560 || img.height() > 2560 {
+                img = img.thumbnail(2560, 2560);
+            }
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
             if w > 0 && h > 0 && w <= 4096 && h <= 4096 {
@@ -14797,7 +15332,11 @@ unsafe fn write_clipboard_files_and_dib(paths: &[PathBuf]) {
                             }
                         }
                         GlobalUnlock(h_dib);
-                        SetClipboardData(CF_DIB, h_dib);
+                        if SetClipboardData(CF_DIB, h_dib).is_null() {
+                            GlobalFree(h_dib);
+                        }
+                    } else {
+                        GlobalFree(h_dib);
                     }
                 }
             }

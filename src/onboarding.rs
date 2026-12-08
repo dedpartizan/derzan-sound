@@ -1,6 +1,6 @@
 use crate::d2d::{
-    lerp_color, rgb, rgba, with_alpha_helper, ButtonStyle, D2DContext, FontKind, HAlign, RectF,
-    COLOR_TEXT,
+    lerp_color, mul_alpha, rgb, rgba, with_alpha_helper, ButtonStyle, D2DContext, FontKind,
+    HAlign, RectF, COLOR_TEXT,
 };
 use crate::online;
 use crate::ui::{hover_weight_slots, AppLanguage, HitAction, HoverSlot, UiState};
@@ -214,8 +214,8 @@ fn paint_onboarding_inner(
 
     let lbl_s0 = if is_en { "01  Language" } else { "01  Язык" };
     let lbl_s1 = if is_en { "02  Music" } else { "02  Музыка" };
-    d2d.draw_text_sized(lbl_s0, t0_r, 12.0, a_t0 > 0.5, false, with_alpha_helper(col_t0, e), HAlign::Center);
-    d2d.draw_text_sized(lbl_s1, t1_r, 12.0, a_t1 > 0.5, false, with_alpha_helper(col_t1, e), HAlign::Center);
+    d2d.draw_text_sized(lbl_s0, t0_r, 12.0, a_t0 > 0.5, false, mul_alpha(col_t0, e), HAlign::Center);
+    d2d.draw_text_sized(lbl_s1, t1_r, 12.0, a_t1 > 0.5, false, mul_alpha(col_t1, e), HAlign::Center);
 
     let line_x = steps_l + step_anim * (step_tab_w + step_gap);
     d2d.fill_round_rect(
@@ -241,7 +241,7 @@ fn paint_onboarding_inner(
         12.5,
         false,
         false,
-        with_alpha_helper(skip_col, e),
+        mul_alpha(skip_col, e),
         HAlign::Center,
     );
     if ob.open {
@@ -261,7 +261,7 @@ fn paint_onboarding_inner(
     if a0 > 0.008 {
         let sx0 = -smoothstep01(step_anim) * 88.0;
         let cx0 = w * 0.5 + sx0;
-        let blk_h = 398.0;
+        let blk_h = 410.0;
         let y_top = (cy_stage - blk_h * 0.5).max(canvas_r.top + 8.0);
 
         // Eyebrow
@@ -359,8 +359,8 @@ fn paint_onboarding_inner(
                 rgba(255, 255, 255, 0.96),
                 act_w,
             );
-            d2d.fill_round_rect(tr, 18.0, with_alpha_helper(bg, a0));
-            d2d.draw_round_rect(tr, 18.0, with_alpha_helper(border, a0), 1.0);
+            d2d.fill_round_rect(tr, 18.0, mul_alpha(bg, a0));
+            d2d.draw_round_rect(tr, 18.0, mul_alpha(border, a0), 1.0);
 
             let fg_primary = lerp_color(rgb(246, 246, 250), rgb(9, 9, 11), act_w);
             let fg_secondary = lerp_color(rgb(142, 146, 160), rgb(82, 84, 94), act_w);
@@ -380,7 +380,7 @@ fn paint_onboarding_inner(
             let dot_cx = tr.right - 28.0;
             let dot_cy = tr.top + 32.0;
             let ring_col = lerp_color(rgba(255, 255, 255, 0.20), rgba(9, 9, 11, 0.88), act_w);
-            d2d.draw_circle(dot_cx, dot_cy, 8.5, with_alpha_helper(ring_col, a0), 1.6);
+            d2d.draw_circle(dot_cx, dot_cy, 8.5, mul_alpha(ring_col, a0), 1.6);
             if act_w > 0.05 {
                 d2d.fill_circle(dot_cx, dot_cy, 4.2 * act_w, rgba(9, 9, 11, act_w * a0));
             }
@@ -453,16 +453,23 @@ fn paint_onboarding_inner(
         let grid_w = (w - 96.0).clamp(560.0, 800.0);
         let grid_l = w * 0.5 - grid_w * 0.5 + sx1;
         let grid_r = grid_l + grid_w;
-        let blk_h = 416.0;
-        let y_top = (cy_stage - blk_h * 0.5).max(canvas_r.top + 8.0);
+        let avail_h = canvas_r.height().max(340.0);
+        let compact_v = avail_h < 438.0;
+        let r1_top_off = if compact_v { 78.0 } else { 96.0 };
+        let r1_h = if compact_v { 134.0 } else { 152.0 };
+        let r2_gap = if compact_v { 10.0 } else { 14.0 };
+        let r2_h = if compact_v { 82.0 } else { 92.0 };
+        let foot_gap = if compact_v { 16.0 } else { 28.0 };
+        let blk_h = r1_top_off + r1_h + r2_gap + r2_h + foot_gap + 44.0;
+        let y_top = (cy_stage - blk_h * 0.5).max(canvas_r.top + 4.0);
         let stagger_r1 = (1.0 - a1) * 10.0;
         let stagger_r2 = (1.0 - a1) * 20.0;
 
         // Header
         d2d.draw_text_sized(
             if is_en { "Bring your music" } else { "Подключите вашу музыку" },
-            RectF::new(grid_l, y_top, grid_r, y_top + 46.0),
-            36.0,
+            RectF::new(grid_l, y_top, grid_r, y_top + if compact_v { 40.0 } else { 46.0 }),
+            if compact_v { 31.0 } else { 36.0 },
             true,
             false,
             rgba(252, 252, 255, a1),
@@ -474,8 +481,8 @@ fn paint_onboarding_inner(
             } else {
                 "Импортируйте плейлисты по ссылке, найдите треки в сети или выберите папку"
             },
-            RectF::new(grid_l + 20.0, y_top + 48.0, grid_r - 20.0, y_top + 74.0),
-            14.5,
+            RectF::new(grid_l + 20.0, y_top + if compact_v { 42.0 } else { 48.0 }, grid_r - 20.0, y_top + if compact_v { 66.0 } else { 74.0 }),
+            if compact_v { 13.5 } else { 14.5 },
             false,
             false,
             rgba(154, 158, 172, 0.92 * a1),
@@ -483,15 +490,14 @@ fn paint_onboarding_inner(
         );
 
         // Row 1: 4 Service Bento Cards
-        let r1_top = y_top + 96.0 + stagger_r1;
-        let r1_h = 152.0;
+        let r1_top = y_top + r1_top_off + stagger_r1;
         let g4 = 12.0;
         let w4 = (grid_w - g4 * 3.0) / 4.0;
 
         let services = [
             (
                 online::ImportPlatform::AppleMusic,
-                9513u64,
+                9509u64,
                 [250.0f32, 45.0, 72.0],
                 "AM",
                 "Apple Music",
@@ -549,7 +555,7 @@ fn paint_onboarding_inner(
                 with_alpha_helper(accent, (0.055 + 0.14 * hw) * a1),
             );
             d2d.pop_clip();
-            d2d.draw_round_rect(cr, 16.0, with_alpha_helper(brd, a1), 1.0);
+            d2d.draw_round_rect(cr, 16.0, mul_alpha(brd, a1), 1.0);
 
             // Swiss badge + dot
             let pill_r = RectF::new(cr.left + 20.0, cr.top + 18.0, cr.left + 64.0, cr.top + 42.0);
@@ -566,20 +572,20 @@ fn paint_onboarding_inner(
             );
             d2d.fill_circle(cr.right - 22.0, cr.top + 30.0, 3.5 + 1.0 * hw, with_alpha_helper(accent, (0.65 + 0.35 * hw) * a1));
 
-            d2d.draw_text_sized(
+            d2d.draw_text_fitted(
                 title,
-                RectF::new(cr.left + 20.0, cr.top + 58.0, cr.right - 16.0, cr.top + 86.0),
+                RectF::new(cr.left + 16.0, cr.top + if compact_v { 48.0 } else { 58.0 }, cr.right - 14.0, cr.top + if compact_v { 74.0 } else { 86.0 }),
+                13.0,
                 18.5,
                 true,
-                false,
                 rgba(250, 250, 253, a1),
                 HAlign::Left,
             );
-            d2d.draw_text_sized(
+            d2d.draw_text_fitted(
                 desc,
-                RectF::new(cr.left + 20.0, cr.top + 86.0, cr.right - 16.0, cr.bottom - 36.0),
+                RectF::new(cr.left + 16.0, cr.top + if compact_v { 74.0 } else { 86.0 }, cr.right - 14.0, cr.bottom - 34.0),
+                10.5,
                 12.5,
-                false,
                 false,
                 rgba(156, 160, 174, 0.90 * a1),
                 HAlign::Left,
@@ -587,11 +593,11 @@ fn paint_onboarding_inner(
             let link_lbl = if is_en { "Import via link  →" } else { "Импорт по ссылке  →" };
             d2d.draw_text_sized(
                 link_lbl,
-                RectF::new(cr.left + 20.0, cr.bottom - 34.0, cr.right - 16.0, cr.bottom - 14.0),
+                RectF::new(cr.left + 16.0, cr.bottom - 32.0, cr.right - 14.0, cr.bottom - 12.0),
                 11.5,
                 true,
                 false,
-                with_alpha_helper(lerp_color(rgb(132, 136, 150), accent, 0.35 + 0.65 * hw), a1),
+                mul_alpha(lerp_color(rgb(132, 136, 150), accent, 0.35 + 0.65 * hw), a1),
                 HAlign::Left,
             );
 
@@ -601,8 +607,7 @@ fn paint_onboarding_inner(
         }
 
         // Row 2: 2 Wide Bento Cards
-        let r2_top = y_top + 96.0 + r1_h + 14.0 + stagger_r2;
-        let r2_h = 92.0;
+        let r2_top = y_top + r1_top_off + r1_h + r2_gap + stagger_r2;
         let g2 = 14.0;
         let w2 = (grid_w - g2) * 0.5;
 
@@ -613,7 +618,11 @@ fn paint_onboarding_inner(
                 "Выбрать папку с MP3 / FLAC / WAV".to_string()
             }
         } else if is_en {
-            format!("{} tracks connected  ·  Change folder", tracks_len)
+            if tracks_len == 1 {
+                "1 track connected  ·  Change folder".to_string()
+            } else {
+                format!("{} tracks connected  ·  Change folder", tracks_len)
+            }
         } else {
             format!("{} трек. уже в базе  ·  Сменить папку", tracks_len)
         };
@@ -666,7 +675,7 @@ fn paint_onboarding_inner(
                 with_alpha_helper(accent, (0.04 + 0.11 * hw) * a1),
             );
             d2d.pop_clip();
-            d2d.draw_round_rect(wr, 16.0, with_alpha_helper(brd, a1), 1.0);
+            d2d.draw_round_rect(wr, 16.0, mul_alpha(brd, a1), 1.0);
 
             let badge = RectF::new(wr.left + 20.0, wr.top + 25.0, wr.left + 68.0, wr.top + 67.0);
             d2d.fill_round_rect(badge, 10.0, with_alpha_helper(accent, (0.12 + 0.09 * hw) * a1));
@@ -707,7 +716,7 @@ fn paint_onboarding_inner(
         }
 
         // Bottom Bar
-        let foot_top = r2_top + r2_h + 28.0;
+        let foot_top = r2_top + r2_h + foot_gap;
         let back_r = RectF::new(grid_l, foot_top, grid_l + 116.0, foot_top + 42.0);
         let h_back = hover_weight_slots(hover_slots, last_dt, 9515, back_r.contains(mx, my));
         if h_back > 0.02 {
@@ -720,7 +729,7 @@ fn paint_onboarding_inner(
             13.5,
             false,
             false,
-            with_alpha_helper(back_col, a1),
+            mul_alpha(back_col, a1),
             HAlign::Left,
         );
 
@@ -779,7 +788,10 @@ mod tests {
             let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
             let old = SelectObject(mem_dc, hbmp);
 
-            let dc_handle = std::mem::transmute::<_, windows::Win32::Graphics::Gdi::HDC>(mem_dc);
+            let dc_handle = std::mem::transmute::<
+                windows_sys::Win32::Graphics::Gdi::HDC,
+                windows::Win32::Graphics::Gdi::HDC,
+            >(mem_dc);
             d2d.bind_dc(dc_handle, w, h).expect("bind dc");
 
             let save_shot = |d2d: &D2DContext, ob: &mut OnboardingState, hover_slots: &mut Vec<HoverSlot>, mx: f32, my: f32, fname: &str| {

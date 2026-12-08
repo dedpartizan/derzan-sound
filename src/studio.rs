@@ -53,17 +53,6 @@ pub struct StudioLayout {
     pub block_right_handles: Vec<(usize, RectF)>,
 }
 
-impl StudioLayout {
-    pub fn track_area(&self) -> RectF {
-        RectF::new(
-            self.ruler_r.left,
-            self.ruler_r.top,
-            self.ruler_r.right,
-            self.wave_track_r.bottom,
-        )
-    }
-}
-
 pub struct StudioState {
     pub active: bool,
     pub px_per_sec: f32,
@@ -131,7 +120,7 @@ impl StudioState {
 
     pub fn clamp_scroll(&mut self, dur_secs: f32) {
         let vis = self.visible_secs();
-        let max_scroll = (dur_secs.max(10.0) - vis * 0.5).max(0.0);
+        let max_scroll = (dur_secs.max(1.0) - vis).max(0.0);
         self.scroll_secs = self.scroll_secs.clamp(0.0, max_scroll);
     }
 
@@ -198,7 +187,8 @@ impl StudioState {
             }
         }
 
-        (best_t.clamp(0.0, dur_secs.max(1.0)), snapped)
+        let max_d = dur_secs.max(1.0);
+        (best_t.clamp(0.0, max_d), snapped.map(|t| t.clamp(0.0, max_d)))
     }
 }
 
@@ -209,34 +199,40 @@ pub fn block_time_range(
     hold_secs: Option<f32>,
 ) -> Option<(f32, f32)> {
     let line = lines.get(idx)?;
-    let start = line.time_secs?;
-    let next_start = lines[idx + 1..]
+    let start = line.time_secs.filter(|t| t.is_finite())?;
+    let next_start = lines
         .iter()
-        .filter_map(|l| l.time_secs)
-        .find(|&t| t > start + 0.05);
-    let natural_end = match next_start {
-        Some(nt) => nt,
-        None => (start + 3.4).min(dur_secs.max(start + 1.2)),
-    };
-    let end = if let Some(e) = line.end_secs {
-        e.min(natural_end).max(start + 0.25)
-    } else if let Some(h) = hold_secs {
-        (start + h).min(natural_end).max(start + 0.25)
+        .enumerate()
+        .filter(|&(k, _)| k != idx)
+        .filter_map(|(_, l)| l.time_secs.filter(|t| t.is_finite() && *t > start + 0.05))
+        .min_by(f32::total_cmp);
+    let hard_limit = next_start.unwrap_or_else(|| dur_secs.max(start + 1.2));
+    let default_end = next_start.unwrap_or_else(|| (start + 3.4).min(hard_limit));
+    let end = if let Some(e) = line.end_secs.filter(|v| v.is_finite()) {
+        e.min(hard_limit).max(start + 0.25)
+    } else if let Some(h) = hold_secs.filter(|v| v.is_finite()) {
+        (start + h).min(hard_limit).max(start + 0.25)
     } else {
-        natural_end
+        default_end
     };
     Some((start, end.max(start + 0.25)))
 }
 
 fn format_ruler_time(secs: f32, is_en: bool) -> String {
-    let total = secs.max(0.0).floor() as u32;
-    let m = total / 60;
-    let s = total % 60;
-    if secs.fract().abs() >= 0.25 && secs < 60.0 {
-        if is_en {
-            format!("{:.1}s", secs)
+    let tenths = (secs.max(0.0) * 10.0).round() as u32;
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    let m = whole / 60;
+    let s = whole % 60;
+    if frac != 0 {
+        if m == 0 {
+            if is_en {
+                format!("{s}.{frac}s")
+            } else {
+                format!("{s}.{frac}с")
+            }
         } else {
-            format!("{:.1}с", secs)
+            format!("{m}:{s:02}.{frac}")
         }
     } else {
         format!("{m}:{s:02}")
@@ -318,7 +314,11 @@ pub fn paint_studio(
     x = b_play.right + 6.0;
 
     let is_en = p.is_en;
-    let b_loop = RectF::new(x, top_bar.top + 2.0, x + 76.0, top_bar.bottom - 2.0);
+    let tight_bar = top_bar.width() < 690.0;
+    let w_loop = if tight_bar { 64.0 } else { 76.0 };
+    let w_follow = if tight_bar { 72.0 } else { 86.0 };
+    let w_snap = if tight_bar { 60.0 } else { 76.0 };
+    let b_loop = RectF::new(x, top_bar.top + 2.0, x + w_loop, top_bar.bottom - 2.0);
     let h_loop = hover_weight_slots(hover_slots, p.last_dt, 9004, b_loop.contains(p.mx, p.my));
     d2d.draw_button_alpha(
         b_loop,
@@ -330,9 +330,9 @@ pub fn paint_studio(
         a,
     );
     hit_zones.push((9004, b_loop, HitAction::StudioToggleLoop));
-    x = b_loop.right + 6.0;
+    x = b_loop.right + 5.0;
 
-    let b_follow = RectF::new(x, top_bar.top + 2.0, x + 86.0, top_bar.bottom - 2.0);
+    let b_follow = RectF::new(x, top_bar.top + 2.0, x + w_follow, top_bar.bottom - 2.0);
     let h_follow = hover_weight_slots(hover_slots, p.last_dt, 9005, b_follow.contains(p.mx, p.my));
     d2d.draw_button_alpha(
         b_follow,
@@ -344,9 +344,9 @@ pub fn paint_studio(
         a,
     );
     hit_zones.push((9005, b_follow, HitAction::StudioToggleAutoFollow));
-    x = b_follow.right + 6.0;
+    x = b_follow.right + 5.0;
 
-    let b_snap = RectF::new(x, top_bar.top + 2.0, x + 76.0, top_bar.bottom - 2.0);
+    let b_snap = RectF::new(x, top_bar.top + 2.0, x + w_snap, top_bar.bottom - 2.0);
     let h_snap = hover_weight_slots(hover_slots, p.last_dt, 9006, b_snap.contains(p.mx, p.my));
     d2d.draw_button_alpha(
         b_snap,
@@ -378,10 +378,13 @@ pub fn paint_studio(
     hit_zones.push((9007, b_zplus, HitAction::StudioZoom(1.3)));
     hit_zones.push((9008, b_zminus, HitAction::StudioZoom(1.0 / 1.3)));
 
-    let b_add = RectF::new(b_zminus.left - 102.0, top_bar.top + 2.0, b_zminus.left - 8.0, top_bar.bottom - 2.0);
-    let h_add = hover_weight_slots(hover_slots, p.last_dt, 9009, b_add.contains(p.mx, p.my));
-    d2d.draw_button_alpha(b_add, 8.0, h_add, ButtonStyle::SoftActive, if is_en { "+ Line here" } else { "+ Строка тут" }, FontKind::Badge, a);
-    hit_zones.push((9009, b_add, HitAction::StudioAddLineAtPlayhead));
+    let add_w = if tight_bar { 82.0 } else { 94.0 };
+    let b_add = RectF::new(b_zminus.left - add_w - 6.0, top_bar.top + 2.0, b_zminus.left - 6.0, top_bar.bottom - 2.0);
+    if b_add.left > b_snap.right + 4.0 {
+        let h_add = hover_weight_slots(hover_slots, p.last_dt, 9009, b_add.contains(p.mx, p.my));
+        d2d.draw_button_alpha(b_add, 8.0, h_add, ButtonStyle::SoftActive, if is_en { "+ Line here" } else { "+ Строка тут" }, FontKind::Badge, a);
+        hit_zones.push((9009, b_add, HitAction::StudioAddLineAtPlayhead));
+    }
 
     if b_add.left - b_snap.right >= 66.0 {
         let b_undo = RectF::new(b_add.left - 64.0, top_bar.top + 2.0, b_add.left - 6.0, top_bar.bottom - 2.0);
@@ -457,18 +460,20 @@ pub fn paint_studio(
         HAlign::Right,
     );
 
-    // Крупный текст титра на красной игле
-    let (cur_text, next_text) = if let Some(ld) = p.lyrics_data {
-        let idx = if ld.synced {
+    // Крупный текст титра на красной игле (единый active_idx для монитора, волны и блоков)
+    let active_idx = p.lyrics_data.and_then(|ld| {
+        if ld.synced {
             lyrics::find_active_line(ld, p.pos_secs, dur)
         } else {
             p.active_lyric_idx
-        };
-        let cur = idx
+        }
+    });
+    let (cur_text, next_text) = if let Some(ld) = p.lyrics_data {
+        let cur = active_idx
             .and_then(|i| ld.lines.get(i))
             .map(|l| l.text.as_str())
             .unwrap_or("");
-        let nxt = idx
+        let nxt = active_idx
             .and_then(|i| ld.lines.get(i + 1))
             .map(|l| l.text.as_str())
             .unwrap_or("");
@@ -603,7 +608,8 @@ pub fn paint_studio(
         mx_cur = b_hp.right + 6.0;
 
         // Справа: действия над выбранным блоком
-        if let Some(sel) = studio.selected_idx {
+        let eff_sel = studio.selected_idx.or(active_idx);
+        if let Some(sel) = eff_sel {
             let line_exists = p
                 .lyrics_data
                 .map(|ld| sel < ld.lines.len())
@@ -633,15 +639,13 @@ pub fn paint_studio(
                     hit_zones.push((9034, b_del, HitAction::StudioDeleteSelected));
                 }
             }
-        } else if let Some(ai) = p.active_lyric_idx {
-            studio.selected_idx = Some(ai);
         }
     }
 
     // 3. ТАЙМЛАЙН (оставшаяся высота lbox)
     let tl_top = mon_r.bottom + 8.0;
     let hint_h = 20.0;
-    let tl_bot = (lbox.bottom - hint_h - 4.0).max(tl_top + 120.0);
+    let tl_bot = (lbox.bottom - hint_h - 4.0).max(tl_top + 80.0);
     let tl_r = RectF::new(lbox.left + 8.0, tl_top, lbox.right - 8.0, tl_bot);
     studio.layout.timeline_r = tl_r;
 
@@ -739,8 +743,8 @@ pub fn paint_studio(
     let minimap_h = 14.0;
     let minimap_r = RectF::new(track_left, tl_r.bottom - minimap_h - 6.0, track_right, tl_r.bottom - 6.0);
     let lanes_top = ruler_r.bottom + 2.0;
-    let lanes_bot = (minimap_r.top - 6.0).max(lanes_top + 100.0);
-    let sub_h = ((lanes_bot - lanes_top) * 0.40).clamp(48.0, 66.0);
+    let lanes_bot = (minimap_r.top - 6.0).max(lanes_top + 40.0).min(minimap_r.top - 2.0);
+    let sub_h = ((lanes_bot - lanes_top) * 0.42).clamp(24.0, 66.0).min((lanes_bot - lanes_top - 18.0).max(16.0));
     let sub_track_r = RectF::new(track_left, lanes_top, track_right, lanes_top + sub_h);
     let wave_track_r = RectF::new(track_left, sub_track_r.bottom + 4.0, track_right, lanes_bot);
 
@@ -866,8 +870,7 @@ pub fn paint_studio(
         let bar_w = 2.0f32;
         let total_w = wave_track_r.width();
         let cols = (total_w / bar_step).floor() as usize;
-        let active_range = p
-            .active_lyric_idx
+        let active_range = active_idx
             .and_then(|ai| block_time_range(&ld.lines, ai, dur, ld.hold_secs));
 
         for c in 0..=cols {
@@ -877,7 +880,11 @@ pub fn paint_studio(
             if t0 > dur + 0.5 {
                 break;
             }
-            let k0 = ((t0 * WAVEFORM_HZ).floor() as usize).min(p.wf_peaks.len().saturating_sub(1));
+            let raw_k0 = (t0 * WAVEFORM_HZ).floor() as usize;
+            if raw_k0 >= p.wf_peaks.len() {
+                break;
+            }
+            let k0 = raw_k0;
             let k1 = ((t1 * WAVEFORM_HZ).ceil() as usize).min(p.wf_peaks.len().saturating_sub(1));
             let mut pk = 0u8;
             for k in k0..=k1.max(k0) {
@@ -909,11 +916,12 @@ pub fn paint_studio(
 
     // ДОРОЖКА СУБТИТРОВ (блоки клипов)
     d2d.push_clip(sub_track_r);
+    let left_cull_margin = (26.0 / studio.px_per_sec.max(1.0)).max(0.5);
     for (i, line) in ld.lines.iter().enumerate() {
         let Some((t_start, t_end)) = block_time_range(&ld.lines, i, dur, ld.hold_secs) else {
             continue;
         };
-        if t_end < vis_start - 0.5 || t_start > vis_end + 0.5 {
+        if t_end < vis_start - left_cull_margin || t_start > vis_end + 0.5 {
             continue;
         }
         let x0 = studio.time_to_x(t_start, track_left);
@@ -923,7 +931,7 @@ pub fn paint_studio(
         if let Some(vis_br) = br.intersect(sub_track_r) {
             studio.layout.block_rects.push((i, vis_br));
             if br.width() >= 28.0 {
-                let rh = RectF::new(br.right - 8.0, br.top, br.right + 2.0, br.bottom);
+                let rh = RectF::new(br.right - 7.0, br.top, br.right, br.bottom);
                 if let Some(vis_rh) = rh.intersect(sub_track_r) {
                     studio.layout.block_right_handles.push((i, vis_rh));
                 }
@@ -931,7 +939,7 @@ pub fn paint_studio(
         }
 
         let is_sel = studio.selected_idx == Some(i);
-        let is_cur = p.active_lyric_idx == Some(i);
+        let is_cur = active_idx == Some(i);
         let hov = sub_track_r.contains(p.mx, p.my) && br.contains(p.mx, p.my);
 
         let (top_c, bot_c, border_c) = if is_sel {
@@ -1080,9 +1088,13 @@ pub fn paint_studio(
         1.5,
     );
     let vis_frac = (studio.visible_secs() / dur).clamp(0.04, 1.0);
-    let thumb_w = (mw * vis_frac).max(26.0).min(mw);
-    let max_scroll = (dur - studio.visible_secs() * 0.5).max(0.01);
-    let scroll_frac = (studio.scroll_secs / max_scroll).clamp(0.0, 1.0);
+    let thumb_w = (mw * vis_frac).clamp(26.0_f32.min(mw), mw);
+    let max_scroll = (dur - studio.visible_secs()).max(0.0);
+    let scroll_frac = if max_scroll > 0.001 {
+        (studio.scroll_secs / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let thumb_x = minimap_r.left + scroll_frac * (mw - thumb_w);
     let thumb_r = RectF::new(thumb_x, minimap_r.top + 1.0, thumb_x + thumb_w, minimap_r.bottom - 1.0);
     studio.layout.minimap_thumb_r = thumb_r;

@@ -27,6 +27,7 @@ pub struct LyricsData {
 
 #[derive(Clone, Debug)]
 pub struct LyricsCandidate {
+    #[allow(dead_code)]
     pub id: u64,
     pub track_name: String,
     pub artist_name: String,
@@ -128,6 +129,7 @@ enum AutoLyricsResult {
     Found(String, LyricsData),
     Instrumental,
     NotFound,
+    NetworkError,
 }
 
 fn is_placeholder_lyric_text(text: &str) -> bool {
@@ -137,7 +139,7 @@ fn is_placeholder_lyric_text(text: &str) -> bool {
     }
     let low = t
         .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '♪' | '♫' | '-' | '.' | ' '))
-        .to_ascii_lowercase();
+        .to_lowercase();
     low.is_empty()
         || matches!(
             low.as_str(),
@@ -160,6 +162,66 @@ fn has_meaningful_lyrics(data: &LyricsData) -> bool {
     meaningful >= 2
 }
 
+fn has_any_meaningful_lyrics(data: &LyricsData) -> bool {
+    data.lines
+        .iter()
+        .any(|l| !is_placeholder_lyric_text(&l.text))
+}
+
+fn decode_cp1251(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else if (0xC0..=0xFF).contains(&b) {
+                char::from_u32(0x0410 + (b - 0xC0) as u32).unwrap_or('?')
+            } else {
+                match b {
+                    0xA8 => 'Ё',
+                    0xB8 => 'ё',
+                    0xAB => '«',
+                    0xBB => '»',
+                    0x96 => '–',
+                    0x97 => '—',
+                    0x85 => '…',
+                    0xB9 => '№',
+                    0xA0 => ' ',
+                    0xAA => 'Є',
+                    0xAF => 'Ї',
+                    0xB2 => 'І',
+                    0xB3 => 'і',
+                    0xBA => 'є',
+                    0xBF => 'ї',
+                    _ => b as char,
+                }
+            }
+        })
+        .collect()
+}
+
+fn read_lrc_text(path: &Path) -> Result<String, std::io::Error> {
+    let bytes = fs::read(path)?;
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Ok(String::from_utf16_lossy(&u16s));
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Ok(String::from_utf16_lossy(&u16s));
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) => Ok(decode_cp1251(e.as_bytes())),
+    }
+}
+
 pub fn load_lyrics(
     track_path: &Path,
     artist: &str,
@@ -168,34 +230,37 @@ pub fn load_lyrics(
 ) -> Option<LyricsData> {
     let lrc_path = track_path.with_extension("lrc");
     if lrc_path.exists() {
-        if let Ok(raw) = fs::read_to_string(&lrc_path) {
-            let trimmed = raw.trim();
-            if trimmed.starts_with(MARKER_INSTRUMENTAL) {
-                return Some(LyricsData {
-                    synced: false,
-                    instrumental: true,
-                    hold_secs: None,
-                    lines: Vec::new(),
-                });
-            }
-            if trimmed.starts_with(MARKER_NONE) {
-                return None;
-            }
-            let parsed = parse_lrc(&raw);
-            if has_meaningful_lyrics(&parsed) {
-                return Some(parsed);
-            }
+        let Ok(raw) = read_lrc_text(&lrc_path) else {
+            // Не перезаписываем существующий локальный файл при ошибке чтения/блокировке!
+            return None;
+        };
+        let clean_raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let trimmed = clean_raw.trim();
+        if trimmed.starts_with(MARKER_INSTRUMENTAL) {
+            return Some(LyricsData {
+                synced: false,
+                instrumental: true,
+                hold_secs: None,
+                lines: Vec::new(),
+            });
+        }
+        if trimmed.starts_with(MARKER_NONE) {
+            return None;
+        }
+        let parsed = parse_lrc(clean_raw);
+        if has_any_meaningful_lyrics(&parsed) {
+            return Some(parsed);
         }
         // Если локальный файл пустой или содержит только заглушки вроде [MUSIC], пробуем найти заново
     }
 
     match auto_fetch_lyrics(artist, title, duration_secs) {
         AutoLyricsResult::Found(raw_text, data) => {
-            let _ = fs::write(&lrc_path, raw_text);
+            let _ = save_lyrics_lrc(track_path, &raw_text);
             Some(data)
         }
         AutoLyricsResult::Instrumental => {
-            let _ = fs::write(&lrc_path, format!("{MARKER_INSTRUMENTAL}\n"));
+            let _ = save_lyrics_lrc(track_path, &format!("{MARKER_INSTRUMENTAL}\n"));
             Some(LyricsData {
                 synced: false,
                 instrumental: true,
@@ -204,21 +269,47 @@ pub fn load_lyrics(
             })
         }
         AutoLyricsResult::NotFound => {
-            let _ = fs::write(&lrc_path, format!("{MARKER_NONE}\n"));
+            let _ = save_lyrics_lrc(track_path, &format!("{MARKER_NONE}\n"));
             None
         }
+        AutoLyricsResult::NetworkError => None,
     }
 }
 
 pub fn save_lyrics_lrc(track_path: &Path, raw: &str) -> Result<(), String> {
     let lrc_path = track_path.with_extension("lrc");
-    fs::write(&lrc_path, raw).map_err(|e| {
-        if crate::ui::is_en_global() {
-            format!("Failed to save .lrc: {e}")
-        } else {
-            format!("Не удалось сохранить .lrc: {e}")
+    let pid = std::process::id();
+    let tmp_name = format!(
+        ".{}.tmp.{pid}",
+        lrc_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("lyrics.lrc")
+    );
+    let tmp_path = lrc_path.with_file_name(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        use std::io::Write;
+        f.write_all(raw.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        if lrc_path.exists() {
+            let _ = fs::remove_file(&lrc_path);
         }
-    })
+        fs::rename(&tmp_path, &lrc_path)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        // Fallback на прямую запись, если rename не удался (например, из-за ограничений ФС)
+        fs::write(&lrc_path, raw).map_err(|_| {
+            if crate::ui::is_en_global() {
+                format!("Failed to save .lrc: {e}")
+            } else {
+                format!("Не удалось сохранить .lrc: {e}")
+            }
+        })?;
+    }
+    Ok(())
 }
 
 pub fn delete_lyrics_lrc(track_path: &Path) {
@@ -254,7 +345,8 @@ pub fn search_lyrics_candidates(query: &str) -> Result<Vec<LyricsCandidate>, Str
         .timeout(Duration::from_secs(6))
         .build();
     let mut out = Vec::new();
-    let mut next_id = 10_000u64;
+    let mut next_id = 1_000_000_000u64;
+    let mut any_net_ok = false;
 
     // 1. LRCLIB
     let lrclib_url = format!("https://lrclib.net/api/search?q={}", percent_encode(q));
@@ -263,20 +355,27 @@ pub fn search_lyrics_candidates(query: &str) -> Result<Vec<LyricsCandidate>, Str
         .set("User-Agent", "DerzanSound/1.0")
         .call()
     {
+        any_net_ok = true;
         if let Ok(items) = resp.into_json::<Vec<LrcLibItem>>() {
             for (idx, item) in items.into_iter().enumerate() {
-                let (synced, raw_lrc) = match (
-                    item.synced_lyrics.filter(|s| !s.trim().is_empty()),
-                    item.plain_lyrics.filter(|s| !s.trim().is_empty()),
-                ) {
-                    (Some(s), _) => (true, s),
-                    (None, Some(p)) => (false, p),
-                    (None, None) => continue,
-                };
-                let parsed = parse_lrc(&raw_lrc);
-                if !has_meaningful_lyrics(&parsed) {
-                    continue;
+                let mut chosen: Option<(String, LyricsData)> = None;
+                if let Some(s) = item.synced_lyrics.filter(|s| !s.trim().is_empty()) {
+                    let p = parse_lrc(&s);
+                    if has_meaningful_lyrics(&p) {
+                        chosen = Some((s, p));
+                    }
                 }
+                if chosen.is_none() {
+                    if let Some(pl) = item.plain_lyrics.filter(|s| !s.trim().is_empty()) {
+                        let p = parse_lrc(&pl);
+                        if has_meaningful_lyrics(&p) {
+                            chosen = Some((pl, p));
+                        }
+                    }
+                }
+                let Some((raw_lrc, parsed)) = chosen else {
+                    continue;
+                };
                 let preview_lines: Vec<String> = raw_lrc
                     .lines()
                     .map(strip_lrc_tags)
@@ -298,8 +397,12 @@ pub fn search_lyrics_candidates(query: &str) -> Result<Vec<LyricsCandidate>, Str
                             if en { "Unknown".to_string() } else { "Неизвестный".to_string() }
                         })
                     ),
-                    duration_secs: item.duration.unwrap_or(0.0).max(0.0),
-                    synced,
+                    duration_secs: item
+                        .duration
+                        .filter(|d| d.is_finite())
+                        .unwrap_or(0.0)
+                        .max(0.0),
+                    synced: parsed.synced,
                     raw_lrc,
                     preview: preview_lines.join(" / "),
                 });
@@ -308,7 +411,11 @@ pub fn search_lyrics_candidates(query: &str) -> Result<Vec<LyricsCandidate>, Str
     }
 
     // 2. NetEase Cloud Music
-    for (title, artist, dur, raw_lrc) in search_netease_candidates(&agent, q, 4) {
+    let ne_items = search_netease_candidates(&agent, q, 4);
+    if !ne_items.is_empty() {
+        any_net_ok = true;
+    }
+    for (title, artist, dur, raw_lrc) in ne_items {
         let parsed = parse_lrc(&raw_lrc);
         if !has_meaningful_lyrics(&parsed) {
             continue;
@@ -335,7 +442,11 @@ pub fn search_lyrics_candidates(query: &str) -> Result<Vec<LyricsCandidate>, Str
     }
 
     // 3. QQ Music
-    for (title, artist, dur, raw_lrc) in search_qq_candidates(&agent, q, 4) {
+    let qq_items = search_qq_candidates(&agent, q, 4);
+    if !qq_items.is_empty() {
+        any_net_ok = true;
+    }
+    for (title, artist, dur, raw_lrc) in qq_items {
         let parsed = parse_lrc(&raw_lrc);
         if !has_meaningful_lyrics(&parsed) {
             continue;
@@ -361,7 +472,14 @@ pub fn search_lyrics_candidates(query: &str) -> Result<Vec<LyricsCandidate>, Str
         });
     }
 
-    out.sort_by(|a, b| b.synced.cmp(&a.synced));
+    if out.is_empty() && !any_net_ok {
+        return Err(if crate::ui::is_en_global() {
+            "Network error while searching lyrics".to_string()
+        } else {
+            "Ошибка сети при поиске текстов".to_string()
+        });
+    }
+    out.sort_by_key(|c| !c.synced);
     out.truncate(15);
     Ok(out)
 }
@@ -484,7 +602,9 @@ fn clean_single_field(raw: &str) -> String {
             '❀' | '★' | '☆' | '♪' | '♫' | '"' | '«' | '»' | '|' => {}
             '⧸' | '/' | '—' | '–' | '-' | '_' => out.push(' '),
             _ if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
-                if ch.is_alphanumeric() || ch.is_whitespace() || ch == '\'' || ch == '’' {
+                if ch == '+' {
+                    break;
+                } else if ch.is_alphanumeric() || ch.is_whitespace() || ch == '\'' || ch == '’' {
                     out.push(ch);
                 } else {
                     out.push(' ');
@@ -494,13 +614,12 @@ fn clean_single_field(raw: &str) -> String {
         }
     }
 
-    let base = out.split('+').next().unwrap_or(&out);
-    let collapsed = collapse_spaced_letters(base);
+    let collapsed = collapse_spaced_letters(&out);
 
     let words: Vec<&str> = collapsed
         .split_whitespace()
         .filter(|w| {
-            let low = w.to_ascii_lowercase();
+            let low = w.to_lowercase();
             !matches!(
                 low.as_str(),
                 "official"
@@ -592,8 +711,8 @@ fn collapse_spaced_letters(input: &str) -> String {
                     let joined: String = tokens[i..j].concat();
                     res.push(joined);
                 } else {
-                    for k in i..j {
-                        res.push(tokens[k].to_string());
+                    for tok in &tokens[i..j] {
+                        res.push((*tok).to_string());
                     }
                 }
                 i = j;
@@ -618,9 +737,7 @@ pub fn clean_query(artist: &str, title: &str) -> String {
         clean_single_field(artist)
     };
     let ct = clean_single_field(title);
-    if ca.is_empty() {
-        ct
-    } else if ct.to_lowercase().contains(&ca.to_lowercase()) {
+    if ca.is_empty() || ct.to_lowercase().contains(&ca.to_lowercase()) {
         ct
     } else {
         format!("{} {}", ca, ct)
@@ -653,9 +770,11 @@ fn build_artist_title_pairs(artist: &str, title: &str) -> Vec<(String, String)> 
         if ta.is_empty() || tt.is_empty() {
             return;
         }
+        let ta_low = ta.to_lowercase();
+        let tt_low = tt.to_lowercase();
         if !pairs
             .iter()
-            .any(|(ea, et)| ea.eq_ignore_ascii_case(&ta) && et.eq_ignore_ascii_case(&tt))
+            .any(|(ea, et)| ea.to_lowercase() == ta_low && et.to_lowercase() == tt_low)
         {
             pairs.push((ta, tt));
         }
@@ -800,12 +919,22 @@ fn clean_synced_lrc(raw: &str) -> Option<(String, LyricsData)> {
             || low_tag.starts_with("[ar:")
             || low_tag.starts_with("[al:")
             || low_tag.starts_with("[by:")
-            || low_tag.starts_with("[offset:")
         {
+            continue;
+        }
+        if low_tag.starts_with("[offset:") {
+            filtered_lines.push(trimmed.to_string());
             continue;
         }
         let body = strip_lrc_tags(trimmed);
         if body.is_empty() {
+            // Сохраняем одиночные пустые таймкоды (маркеры паузы/окончания строки)
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let inner = &trimmed[1..trimmed.len() - 1];
+                if parse_lrc_timestamp(inner).is_some() {
+                    filtered_lines.push(trimmed.to_string());
+                }
+            }
             continue;
         }
         let low_body = body.to_lowercase();
@@ -982,7 +1111,7 @@ fn fetch_from_lyrics_ovh(
         return None;
     }
     let parsed = parse_lrc(&cleaned);
-    if parsed.lines.is_empty() {
+    if !has_meaningful_lyrics(&parsed) {
         return None;
     }
     Some(AutoLyricsResult::Found(cleaned, parsed))
@@ -1351,6 +1480,20 @@ fn auto_fetch_lyrics(artist: &str, title: &str, duration_secs: f32) -> AutoLyric
         }
     }
 
+    // Не кэшируем [derzan:none], если вообще нет соединения с lrclib.net (оффлайн / сбой DNS)
+    let online_ok = match agent
+        .get("https://lrclib.net/api/search?q=test")
+        .set("User-Agent", "DerzanSound/1.0")
+        .call()
+    {
+        Ok(_) => true,
+        Err(ureq::Error::Status(_, _)) => true,
+        Err(ureq::Error::Transport(_)) => false,
+    };
+    if !online_ok {
+        return AutoLyricsResult::NetworkError;
+    }
+
     AutoLyricsResult::NotFound
 }
 
@@ -1368,10 +1511,25 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+fn is_known_lrc_meta_tag(tag: &str) -> bool {
+    let low = tag.trim().to_ascii_lowercase();
+    low.starts_with("ti:")
+        || low.starts_with("ar:")
+        || low.starts_with("al:")
+        || low.starts_with("au:")
+        || low.starts_with("by:")
+        || low.starts_with("re:")
+        || low.starts_with("ve:")
+        || low.starts_with("length:")
+        || low.starts_with("offset:")
+        || low.starts_with("derzan:")
+}
+
 pub fn parse_lrc(raw: &str) -> LyricsData {
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let mut lines: Vec<LyricLine> = Vec::new();
-    let mut has_time = false;
     let mut hold_secs: Option<f32> = None;
+    let mut offset_secs: f32 = 0.0;
 
     for raw_line in raw.lines() {
         let mut rest = raw_line.trim();
@@ -1386,11 +1544,25 @@ pub fn parse_lrc(raw: &str) -> LyricsData {
                             hold_secs = Some(v.clamp(0.5, 30.0));
                         }
                     }
+                    rest = rest[end + 1..].trim_start();
+                } else if tag.to_ascii_lowercase().starts_with("offset:") {
+                    if let Some((_, val_s)) = tag.split_once(':') {
+                        if let Ok(ms) = val_s.trim().parse::<f32>() {
+                            if ms.is_finite() {
+                                offset_secs = (ms / 1000.0).clamp(-300.0, 300.0);
+                            }
+                        }
+                    }
+                    rest = rest[end + 1..].trim_start();
                 } else if let Some(t) = parse_lrc_timestamp(tag) {
                     stamps.push(t);
-                    has_time = true;
+                    rest = rest[end + 1..].trim_start();
+                } else if is_known_lrc_meta_tag(tag) {
+                    rest = rest[end + 1..].trim_start();
+                } else {
+                    // Обычный текст в квадратных скобках вроде [Припев] или [Chorus] — не съедаем!
+                    break;
                 }
-                rest = rest[end + 1..].trim_start();
             } else {
                 break;
             }
@@ -1427,17 +1599,28 @@ pub fn parse_lrc(raw: &str) -> LyricsData {
         }
     }
 
-    if has_time {
+    if offset_secs.abs() > 0.001 {
+        for line in &mut lines {
+            if let Some(t) = line.time_secs.as_mut() {
+                *t = (*t + offset_secs).max(0.0);
+            }
+            if let Some(e) = line.end_secs.as_mut() {
+                *e = (*e + offset_secs).max(0.0);
+            }
+        }
+    }
+
+    let synced = lines.iter().any(|l| l.time_secs.is_some());
+    if synced {
         lines.sort_by(|a, b| {
             a.time_secs
                 .unwrap_or(f32::MAX)
-                .partial_cmp(&b.time_secs.unwrap_or(f32::MAX))
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&b.time_secs.unwrap_or(f32::MAX))
         });
     }
 
     LyricsData {
-        synced: has_time,
+        synced,
         instrumental: false,
         hold_secs,
         lines,
@@ -1445,46 +1628,88 @@ pub fn parse_lrc(raw: &str) -> LyricsData {
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<f32> {
-    let (m_str, s_str) = tag.split_once(':')?;
-    let mins: f32 = m_str.trim().parse().ok()?;
-    let secs: f32 = s_str.trim().parse().ok()?;
-    Some(mins * 60.0 + secs)
+    let t = tag.trim();
+    if t.is_empty() || t.starts_with('-') || t.starts_with('+') {
+        return None;
+    }
+    let mut parts = t.split(':');
+    let m_str = parts.next()?.trim();
+    let s_part = parts.next()?.trim();
+    if m_str.is_empty() || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mins: f32 = m_str.parse().ok()?;
+    let secs: f32 = if let Some(cs_part) = parts.next() {
+        // Формат [mm:ss:xx] (часто в NetEase/QQ)
+        if parts.next().is_some() {
+            return None;
+        }
+        let s_clean = s_part.trim();
+        let cs_clean = cs_part.trim();
+        if s_clean.is_empty()
+            || cs_clean.is_empty()
+            || !s_clean.bytes().all(|b| b.is_ascii_digit())
+            || !cs_clean.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let whole: f32 = s_clean.parse().ok()?;
+        let frac_denom = 10f32.powi(cs_clean.len().min(6) as i32);
+        let frac: f32 = cs_clean.parse::<f32>().ok()? / frac_denom;
+        whole + frac
+    } else {
+        let s_norm = s_part.replace(',', ".");
+        if s_norm.is_empty()
+            || !s_norm
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.')
+            || s_norm.bytes().filter(|&b| b == b'.').count() > 1
+        {
+            return None;
+        }
+        s_norm.parse().ok()?
+    };
+    let total = mins * 60.0 + secs;
+    if mins.is_finite() && secs.is_finite() && total.is_finite() && mins >= 0.0 && secs >= 0.0 {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 pub fn find_active_line(data: &LyricsData, pos_secs: f32, dur_secs: f32) -> Option<usize> {
-    if data.lines.is_empty() {
+    if data.lines.is_empty() || !pos_secs.is_finite() {
         return None;
     }
     if data.synced {
         let target = pos_secs + 0.14;
-        let mut active = None;
+        let mut active: Option<(usize, f32)> = None;
         for (i, line) in data.lines.iter().enumerate() {
             if let Some(t) = line.time_secs {
-                if t <= target {
-                    active = Some(i);
-                } else {
-                    break;
+                if t.is_finite() && t <= target {
+                    if active.map(|(_, best_t)| t >= best_t).unwrap_or(true) {
+                        active = Some((i, t));
+                    }
                 }
             }
         }
-        if let Some(i) = active {
+        if let Some((i, t_start)) = active {
             if let Some(line) = data.lines.get(i) {
-                if let Some(t_start) = line.time_secs {
-                    let eff_end = line.end_secs.or_else(|| data.hold_secs.map(|h| t_start + h));
-                    if let Some(e) = eff_end {
-                        if pos_secs > e {
-                            return None;
-                        }
+                let eff_end = line
+                    .end_secs
+                    .filter(|e| e.is_finite())
+                    .or_else(|| data.hold_secs.filter(|h| h.is_finite()).map(|h| t_start + h));
+                if let Some(e) = eff_end {
+                    if pos_secs > e {
+                        return None;
                     }
                 }
             }
             Some(i)
-        } else if data.hold_secs.is_some() {
-            None
         } else {
-            Some(0)
+            None
         }
-    } else if dur_secs > 1.0 {
+    } else if dur_secs.is_finite() && dur_secs > 1.0 {
         let frac = (pos_secs / dur_secs).clamp(0.0, 0.999);
         Some((frac * data.lines.len() as f32) as usize)
     } else {
@@ -1504,16 +1729,22 @@ pub fn format_lrc_timestamp(secs: f32) -> String {
 pub fn serialize_lrc(data: &LyricsData) -> String {
     let mut out = String::new();
     if let Some(h) = data.hold_secs {
-        out.push_str(&format!("[derzan:hold={:.1}]\n", h.clamp(0.5, 30.0)));
+        if h.is_finite() {
+            out.push_str(&format!("[derzan:hold={:.1}]\n", h.clamp(0.5, 30.0)));
+        }
     }
     for line in &data.lines {
-        if let Some(t) = line.time_secs {
+        if let Some(t) = line.time_secs.filter(|v| v.is_finite()) {
             out.push_str(&format_lrc_timestamp(t));
             out.push(' ');
         }
-        out.push_str(&line.text);
+        let clean_text = line.text.replace(['\r', '\n'], " ");
+        out.push_str(clean_text.trim());
         out.push('\n');
-        if let (Some(t), Some(e)) = (line.time_secs, line.end_secs) {
+        if let (Some(t), Some(e)) = (
+            line.time_secs.filter(|v| v.is_finite()),
+            line.end_secs.filter(|v| v.is_finite()),
+        ) {
             if e > t + 0.05 {
                 out.push_str(&format_lrc_timestamp(e));
                 out.push('\n');
@@ -1524,23 +1755,58 @@ pub fn serialize_lrc(data: &LyricsData) -> String {
 }
 
 pub fn shift_lyrics(data: &mut LyricsData, delta_secs: f32) {
+    if !delta_secs.is_finite() {
+        return;
+    }
     for line in &mut data.lines {
         if let Some(t) = line.time_secs.as_mut() {
+            if !t.is_finite() {
+                *t = 0.0;
+            }
             let new_t = (*t + delta_secs).max(0.0);
             let actual_d = new_t - *t;
             *t = new_t;
             if let Some(e) = line.end_secs.as_mut() {
-                *e = (*e + actual_d).max(new_t + 0.15);
+                if e.is_finite() {
+                    *e = (*e + actual_d).max(new_t + 0.15);
+                } else {
+                    *e = new_t + 0.15;
+                }
             }
         }
     }
 }
 
 pub fn align_lyrics_to_line(data: &mut LyricsData, line_idx: usize, current_pos: f32) -> bool {
+    if !current_pos.is_finite() {
+        return false;
+    }
     if let Some(Some(t)) = data.lines.get(line_idx).map(|l| l.time_secs) {
-        shift_lyrics(data, current_pos - t);
-        true
-    } else {
-        false
+        if t.is_finite() {
+            shift_lyrics(data, current_pos - t);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bom_brackets_offset_and_rejects_nan() {
+        let raw = "\u{FEFF}[offset:500]\n[00:01.00] [Припев]\n[00:02:50] Line two\n[NaN:00] Bad\n[-01:10.00] Neg\n[00:04,25] Comma\n";
+        let data = parse_lrc(raw);
+        assert!(data.synced);
+        assert_eq!(data.lines.len(), 5);
+        assert_eq!(data.lines[0].text, "[Припев]");
+        assert!((data.lines[0].time_secs.unwrap() - 1.5).abs() < 0.01);
+        assert!((data.lines[1].time_secs.unwrap() - 3.0).abs() < 0.01);
+        assert!((data.lines[2].time_secs.unwrap() - 4.75).abs() < 0.01);
+        assert!(data.lines[3].time_secs.is_none());
+        assert!(data.lines[4].time_secs.is_none());
+        assert_eq!(find_active_line(&data, 0.2, 60.0), None);
+        assert_eq!(find_active_line(&data, 1.5, 60.0), Some(0));
     }
 }

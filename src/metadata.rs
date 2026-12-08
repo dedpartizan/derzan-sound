@@ -41,7 +41,7 @@ pub fn scan_directory(dir: &Path) -> Vec<TrackMeta> {
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_string();
-        let file_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let (fallback_artist, fallback_title) = parse_filename(&file_name);
 
         let mut title = fallback_title;
@@ -80,7 +80,7 @@ pub fn scan_directory(dir: &Path) -> Vec<TrackMeta> {
         });
     }
 
-    tracks.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+    tracks.sort_by_key(|t| t.file_name.to_lowercase());
     tracks
 }
 
@@ -112,6 +112,55 @@ fn be_u32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
+fn bgra_len_checked(w: u32, h: u32) -> Option<usize> {
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+}
+
+fn cp1251_byte_to_char(b: u8) -> char {
+    if b < 0x80 {
+        return b as char;
+    }
+    if (0xC0..=0xFF).contains(&b) {
+        return char::from_u32(0x0410 + (b - 0xC0) as u32).unwrap_or('?');
+    }
+    match b {
+        0xA8 => 'Ё',
+        0xB8 => 'ё',
+        0xAB => '«',
+        0xBB => '»',
+        0x96 => '–',
+        0x97 => '—',
+        0x85 => '…',
+        0xB9 => '№',
+        0x91 => '‘',
+        0x92 => '’',
+        0x93 => '“',
+        0x94 => '”',
+        0x95 => '•',
+        0xA0 => ' ',
+        0xAA => 'Є',
+        0xAF => 'Ї',
+        0xB2 => 'І',
+        0xB3 => 'і',
+        0xBA => 'є',
+        0xBF => 'ї',
+        _ => b as char,
+    }
+}
+
+fn decode_latin1_or_cp1251(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let slice = &bytes[..end];
+    let has_cyrillic_range = slice.iter().any(|&b| (0xC0..=0xFF).contains(&b) || b == 0xA8 || b == 0xB8);
+    if has_cyrillic_range {
+        slice.iter().map(|&b| cp1251_byte_to_char(b)).collect()
+    } else {
+        slice.iter().map(|&b| b as char).collect()
+    }
+}
+
 fn decode_id3_text(payload: &[u8]) -> Option<String> {
     if payload.is_empty() {
         return None;
@@ -119,7 +168,7 @@ fn decode_id3_text(payload: &[u8]) -> Option<String> {
     let enc = payload[0];
     let data = &payload[1..];
     let s = match enc {
-        0 => data.iter().map(|&c| c as char).collect::<String>(),
+        0 => decode_latin1_or_cp1251(data),
         1 => {
             if data.len() < 2 {
                 return None;
@@ -156,7 +205,10 @@ fn decode_id3_text(payload: &[u8]) -> Option<String> {
             let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
             String::from_utf8_lossy(&data[..end]).into_owned()
         }
-        _ => String::from_utf8_lossy(data).into_owned(),
+        _ => {
+            let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+            String::from_utf8_lossy(&data[..end]).into_owned()
+        }
     };
     let trimmed = s.trim_matches('\0').trim().to_string();
     if trimmed.is_empty() {
@@ -164,6 +216,34 @@ fn decode_id3_text(payload: &[u8]) -> Option<String> {
     } else {
         Some(trimmed)
     }
+}
+
+fn id3v2_frame_size(ver: u8, raw_sz: &[u8]) -> u64 {
+    if ver == 4 {
+        let non_syncsafe = (raw_sz[0] | raw_sz[1] | raw_sz[2] | raw_sz[3]) & 0x80 != 0;
+        if non_syncsafe {
+            be_u32(raw_sz) as u64
+        } else {
+            syncsafe_u32(raw_sz) as u64
+        }
+    } else {
+        be_u32(raw_sz) as u64
+    }
+}
+
+fn strip_id3_frame_extra<'a>(ver: u8, fhdr: &[u8; 10], payload: &'a [u8]) -> &'a [u8] {
+    let mut p = payload;
+    if ver == 4 {
+        if (fhdr[9] & 0x40) != 0 && !p.is_empty() {
+            p = &p[1..]; // grouping identity
+        }
+        if (fhdr[9] & 0x01) != 0 && p.len() >= 4 {
+            p = &p[4..]; // data length indicator
+        }
+    } else if ver == 3 && (fhdr[9] & 0x20) != 0 && !p.is_empty() {
+        p = &p[1..]; // grouping identity
+    }
+    p
 }
 
 /// Читает только TIT2 и TPE1, пропуская APIC без загрузки обложки в RAM.
@@ -177,11 +257,51 @@ fn read_id3v2_text_tags(f: &mut File) -> (Option<String>, Option<String>, u64) {
     }
     let ver = hdr[3];
     let flags = hdr[5];
+    let tag_unsync = (flags & 0x80) != 0;
     let tag_size = syncsafe_u32(&hdr[6..10]) as u64;
     let audio_offset = 10 + tag_size + if flags & 0x10 != 0 { 10 } else { 0 };
 
     if ver < 3 {
         return (None, None, audio_offset);
+    }
+
+    // Для ID3v2.3 с флагом tag_unsync разэкранируем тело тега целиком (если оно разумного размера)
+    if ver == 3 && tag_unsync && tag_size <= 8 * 1024 * 1024 {
+        let mut raw_body = vec![0u8; tag_size as usize];
+        if f.read_exact(&mut raw_body).is_ok() {
+            let body = unescape_unsync(&raw_body);
+            let mut pos = 0usize;
+            if flags & 0x40 != 0 && pos + 4 <= body.len() {
+                let ext_sz = be_u32(&body[pos..pos + 4]) as usize + 4;
+                pos = pos.saturating_add(ext_sz);
+            }
+            let mut title = None;
+            let mut artist = None;
+            while pos + 10 <= body.len() {
+                let fhdr: [u8; 10] = body[pos..pos + 10].try_into().unwrap();
+                if fhdr[0] == 0 {
+                    break;
+                }
+                let size = be_u32(&fhdr[4..8]) as usize;
+                if size == 0 || pos + 10 + size > body.len() {
+                    break;
+                }
+                let id = &fhdr[0..4];
+                if (id == b"TIT2" || id == b"TPE1") && size <= 8192 {
+                    let payload = strip_id3_frame_extra(ver, &fhdr, &body[pos + 10..pos + 10 + size]);
+                    if id == b"TIT2" {
+                        title = decode_id3_text(payload);
+                    } else {
+                        artist = decode_id3_text(payload);
+                    }
+                }
+                pos += 10 + size;
+                if title.is_some() && artist.is_some() {
+                    break;
+                }
+            }
+            return (title, artist, audio_offset);
+        }
     }
 
     let mut pos: u64 = 10;
@@ -193,7 +313,7 @@ fn read_id3v2_text_tags(f: &mut File) -> (Option<String>, Option<String>, u64) {
             } else {
                 be_u32(&ext) as u64 + 4
             };
-            pos += ext_sz;
+            pos = pos.saturating_add(ext_sz);
             let _ = f.seek(SeekFrom::Start(pos));
         }
     }
@@ -211,21 +331,24 @@ fn read_id3v2_text_tags(f: &mut File) -> (Option<String>, Option<String>, u64) {
             break;
         }
         let id = &fhdr[0..4];
-        let size = if ver == 4 {
-            syncsafe_u32(&fhdr[4..8]) as u64
-        } else {
-            be_u32(&fhdr[4..8]) as u64
-        };
+        let size = id3v2_frame_size(ver, &fhdr[4..8]);
         if size == 0 || pos + 10 + size > end {
             break;
         }
         if (id == b"TIT2" || id == b"TPE1") && size <= 8192 {
             let mut buf = vec![0u8; size as usize];
             if f.read_exact(&mut buf).is_ok() {
+                let frame_unsync = ver == 4 && (fhdr[9] & 0x02) != 0;
+                let mut payload: &[u8] = strip_id3_frame_extra(ver, &fhdr, &buf);
+                let unescaped;
+                if tag_unsync || frame_unsync {
+                    unescaped = unescape_unsync(payload);
+                    payload = &unescaped;
+                }
                 if id == b"TIT2" {
-                    title = decode_id3_text(&buf);
+                    title = decode_id3_text(payload);
                 } else {
-                    artist = decode_id3_text(&buf);
+                    artist = decode_id3_text(payload);
                 }
             }
         }
@@ -310,8 +433,44 @@ fn extract_id3_cover(path: &Path) -> Option<Vec<u8>> {
     let tag_flags = hdr[5];
     let tag_unsync = (tag_flags & 0x80) != 0;
     let tag_size = syncsafe_u32(&hdr[6..10]) as u64;
-    let mut pos: u64 = 10;
 
+    // ID3v2.3 с tag_unsync требует разэкранирования всего тега до парсинга фреймов
+    if ver == 3 && tag_unsync && tag_size <= 24 * 1024 * 1024 {
+        let mut raw_body = vec![0u8; tag_size as usize];
+        f.read_exact(&mut raw_body).ok()?;
+        let body = unescape_unsync(&raw_body);
+        let mut pos = 0usize;
+        if tag_flags & 0x40 != 0 && pos + 4 <= body.len() {
+            let ext_sz = be_u32(&body[pos..pos + 4]) as usize + 4;
+            pos = pos.saturating_add(ext_sz);
+        }
+        let mut fallback_img: Option<Vec<u8>> = None;
+        while pos + 10 <= body.len() {
+            let fhdr: [u8; 10] = body[pos..pos + 10].try_into().ok()?;
+            if fhdr[0] == 0 {
+                break;
+            }
+            let size = be_u32(&fhdr[4..8]) as usize;
+            if size == 0 || pos + 10 + size > body.len() {
+                break;
+            }
+            if &fhdr[0..4] == b"APIC" && size <= 16 * 1024 * 1024 {
+                let payload = strip_id3_frame_extra(ver, &fhdr, &body[pos + 10..pos + 10 + size]);
+                if let Some((pic_type, img)) = parse_apic_payload(payload) {
+                    if pic_type == 3 {
+                        return Some(img);
+                    }
+                    if fallback_img.is_none() {
+                        fallback_img = Some(img);
+                    }
+                }
+            }
+            pos += 10 + size;
+        }
+        return fallback_img;
+    }
+
+    let mut pos: u64 = 10;
     if tag_flags & 0x40 != 0 {
         let mut ext = [0u8; 4];
         if f.read_exact(&mut ext).is_ok() {
@@ -320,12 +479,13 @@ fn extract_id3_cover(path: &Path) -> Option<Vec<u8>> {
             } else {
                 be_u32(&ext) as u64 + 4
             };
-            pos += ext_sz;
+            pos = pos.saturating_add(ext_sz);
         }
     }
 
     let end = 10 + tag_size;
     let mut fhdr = [0u8; 10];
+    let mut fallback_img: Option<Vec<u8>> = None;
     while pos + 10 <= end {
         f.seek(SeekFrom::Start(pos)).ok()?;
         f.read_exact(&mut fhdr).ok()?;
@@ -333,17 +493,7 @@ fn extract_id3_cover(path: &Path) -> Option<Vec<u8>> {
             break;
         }
         let id = &fhdr[0..4];
-        let mut size = if ver == 4 {
-            syncsafe_u32(&fhdr[4..8]) as u64
-        } else {
-            be_u32(&fhdr[4..8]) as u64
-        };
-        if ver == 4 && size > 127 && pos + 10 + size > end {
-            let be_sz = be_u32(&fhdr[4..8]) as u64;
-            if be_sz > 0 && pos + 10 + be_sz <= end {
-                size = be_sz;
-            }
-        }
+        let size = id3v2_frame_size(ver, &fhdr[4..8]);
         if size == 0 || pos + 10 + size > end {
             break;
         }
@@ -351,21 +501,44 @@ fn extract_id3_cover(path: &Path) -> Option<Vec<u8>> {
             let mut buf = vec![0u8; size as usize];
             f.read_exact(&mut buf).ok()?;
             let frame_unsync = ver == 4 && (fhdr[9] & 0x02) != 0;
-            let has_dli = ver == 4 && (fhdr[9] & 0x01) != 0;
-            let mut payload: &[u8] = &buf;
-            if has_dli && payload.len() >= 4 {
-                payload = &payload[4..];
-            }
+            let mut payload: &[u8] = strip_id3_frame_extra(ver, &fhdr, &buf);
             let unescaped;
             if tag_unsync || frame_unsync {
                 unescaped = unescape_unsync(payload);
                 payload = &unescaped;
             }
-            if let Some(img) = parse_apic_payload(payload) {
-                return Some(img);
+            if let Some((pic_type, img)) = parse_apic_payload(payload) {
+                if pic_type == 3 {
+                    return Some(img);
+                }
+                if fallback_img.is_none() {
+                    fallback_img = Some(img);
+                }
             }
         }
         pos += 10 + size;
+    }
+    fallback_img
+}
+
+fn parse_flac_picture_block(buf: &[u8]) -> Option<(u32, Vec<u8>)> {
+    if buf.len() < 32 {
+        return None;
+    }
+    let pic_type = be_u32(&buf[0..4]);
+    let mut off = 4usize;
+    let mime_len = be_u32(buf.get(off..off + 4)?) as usize;
+    off = off.checked_add(4)?.checked_add(mime_len)?;
+    let desc_len = be_u32(buf.get(off..off + 4)?) as usize;
+    off = off.checked_add(4)?.checked_add(desc_len)?.checked_add(16)?;
+    let data_len = be_u32(buf.get(off..off + 4)?) as usize;
+    off = off.checked_add(4)?;
+    let end = off.checked_add(data_len)?;
+    if data_len > 0 && end <= buf.len() && starts_with_image_magic(&buf[off..end]) {
+        return Some((pic_type, buf[off..end].to_vec()));
+    }
+    if let Some(magic_pos) = find_image_magic(buf) {
+        return Some((pic_type, buf[magic_pos..].to_vec()));
     }
     None
 }
@@ -377,6 +550,7 @@ fn extract_flac_cover(path: &Path) -> Option<Vec<u8>> {
     if &magic != b"fLaC" {
         return None;
     }
+    let mut fallback_img: Option<Vec<u8>> = None;
     loop {
         let mut bhdr = [0u8; 4];
         f.read_exact(&mut bhdr).ok()?;
@@ -386,24 +560,14 @@ fn extract_flac_cover(path: &Path) -> Option<Vec<u8>> {
         if btype == 6 && len <= 16 * 1024 * 1024 && len >= 32 {
             let mut buf = vec![0u8; len as usize];
             f.read_exact(&mut buf).ok()?;
-            // PICTURE block: type(4) + mime_len(4) + mime + desc_len(4) + desc + w,h,depth,colors(16) + data_len(4) + data
-            let mut off = 4usize;
-            if off + 4 > buf.len() { return None; }
-            let mime_len = be_u32(&buf[off..off + 4]) as usize;
-            off += 4 + mime_len;
-            if off + 4 > buf.len() { return None; }
-            let desc_len = be_u32(&buf[off..off + 4]) as usize;
-            off += 4 + desc_len + 16;
-            if off + 4 > buf.len() { return None; }
-            let data_len = be_u32(&buf[off..off + 4]) as usize;
-            off += 4;
-            if off + data_len <= buf.len() && data_len > 0 {
-                return Some(buf[off..off + data_len].to_vec());
+            if let Some((pic_type, img)) = parse_flac_picture_block(&buf) {
+                if pic_type == 3 {
+                    return Some(img);
+                }
+                if fallback_img.is_none() {
+                    fallback_img = Some(img);
+                }
             }
-            if let Some(magic_pos) = find_image_magic(&buf) {
-                return Some(buf[magic_pos..].to_vec());
-            }
-            return None;
         } else {
             f.seek(SeekFrom::Current(len as i64)).ok()?;
         }
@@ -411,12 +575,12 @@ fn extract_flac_cover(path: &Path) -> Option<Vec<u8>> {
             break;
         }
     }
-    None
+    fallback_img
 }
 
-fn parse_apic_payload(buf: &[u8]) -> Option<Vec<u8>> {
+fn parse_apic_payload(buf: &[u8]) -> Option<(u8, Vec<u8>)> {
     if buf.len() < 4 {
-        return find_image_magic(buf).map(|p| buf[p..].to_vec());
+        return None;
     }
     let enc = buf[0];
     let mut idx = 1;
@@ -425,8 +589,10 @@ fn parse_apic_payload(buf: &[u8]) -> Option<Vec<u8>> {
         idx += 1;
     }
     idx += 1; // skip null
+    let mut pic_type = 0u8;
     if idx < buf.len() {
-        idx += 1; // picture type byte
+        pic_type = buf[idx];
+        idx += 1;
     }
     if idx < buf.len() {
         // Description (null-terminated, encoding-dependent)
@@ -446,16 +612,12 @@ fn parse_apic_payload(buf: &[u8]) -> Option<Vec<u8>> {
         }
     }
     if idx < buf.len() && starts_with_image_magic(&buf[idx..]) {
-        return Some(buf[idx..].to_vec());
+        return Some((pic_type, buf[idx..].to_vec()));
     }
     if let Some(magic_pos) = find_image_magic(buf) {
-        return Some(buf[magic_pos..].to_vec());
+        return Some((pic_type, buf[magic_pos..].to_vec()));
     }
-    if idx < buf.len() {
-        Some(buf[idx..].to_vec())
-    } else {
-        None
-    }
+    None
 }
 
 /// Быстрая оценка длительности MP3 по первому фрейму и заголовку Xing/Info.
@@ -514,15 +676,47 @@ fn estimate_mp3_duration(f: &mut File, audio_offset: u64, file_size: u64) -> f32
                     }
                 }
 
-                // Fallback по CBR битрейту
+                // Проверяем Fraunhofer VBRI (всегда по смещению +32 от заголовка фрейма)
+                let vbri_pos = i + 4 + 32;
+                if vbri_pos + 18 <= buf.len() && &buf[vbri_pos..vbri_pos + 4] == b"VBRI" {
+                    let frames = be_u32(&buf[vbri_pos + 14..vbri_pos + 18]);
+                    if frames > 0 {
+                        return (frames as f32 * samples_per_frame) / sample_rate as f32;
+                    }
+                }
+
+                // Fallback по CBR битрейту с подтверждением второго валидного MP3-фрейма
                 let kbps: u32 = if version_bits == 3 {
                     [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0][bitrate_idx as usize]
                 } else {
                     [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0][bitrate_idx as usize]
                 };
                 if kbps > 0 && file_size > audio_offset {
-                    let audio_bytes = (file_size - audio_offset) as f32;
-                    return (audio_bytes * 8.0) / (kbps as f32 * 1000.0);
+                    let padding = ((b2 >> 1) & 0x01) as u32;
+                    let coeff: u32 = if version_bits == 3 { 144_000 } else { 72_000 };
+                    let frame_len = ((coeff * kbps) / sample_rate + padding) as usize;
+                    let next_ok = if frame_len >= 4 && i + frame_len + 4 <= buf.len() {
+                        let nb0 = buf[i + frame_len];
+                        let nb1 = buf[i + frame_len + 1];
+                        let nb2 = buf[i + frame_len + 2];
+                        let n_ver = (nb1 >> 3) & 0x03;
+                        let n_lay = (nb1 >> 1) & 0x03;
+                        let n_br = (nb2 >> 4) & 0x0F;
+                        let n_sr = (nb2 >> 2) & 0x03;
+                        nb0 == 0xFF
+                            && (nb1 & 0xE0) == 0xE0
+                            && n_ver == version_bits
+                            && n_lay == 1
+                            && n_br > 0
+                            && n_br < 15
+                            && n_sr == sr_idx
+                    } else {
+                        true
+                    };
+                    if next_ok {
+                        let audio_bytes = (file_size - audio_offset) as f32;
+                        return (audio_bytes * 8.0) / (kbps as f32 * 1000.0);
+                    }
                 }
             }
         }
@@ -531,12 +725,16 @@ fn estimate_mp3_duration(f: &mut File, audio_offset: u64, file_size: u64) -> f32
     0.0
 }
 
-/// Декодирует байты обложки (JPEG/PNG) и уменьшает до квадрата max_dim x max_dim в формате BGRA
-/// для прямой передачи в ID2D1HwndRenderTarget::CreateBitmap.
-pub fn decode_cover_bgra(bytes: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_cover_straight_bgra(bytes: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if max_dim == 0 {
+        return None;
+    }
     let img = image::load_from_memory(bytes).ok()?;
     let w = img.width();
     let h = img.height();
+    if w == 0 || h == 0 {
+        return None;
+    }
     let side = w.min(h);
     let x = (w - side) / 2;
     let y = (h - side) / 2;
@@ -550,6 +748,22 @@ pub fn decode_cover_bgra(bytes: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8
     Some((max_dim, max_dim, bgra))
 }
 
+/// Декодирует байты обложки (JPEG/PNG/WebP) и уменьшает до квадрата max_dim x max_dim в формате
+/// premultiplied BGRA для прямой передачи в ID2D1HwndRenderTarget::CreateBitmap.
+pub fn decode_cover_bgra(bytes: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h, mut bgra) = decode_cover_straight_bgra(bytes, max_dim)?;
+    for px in bgra.chunks_exact_mut(4) {
+        let a = px[3];
+        if a < 255 {
+            let af = a as f32 / 255.0;
+            px[0] = (px[0] as f32 * af).round() as u8;
+            px[1] = (px[1] as f32 * af).round() as u8;
+            px[2] = (px[2] as f32 * af).round() as u8;
+        }
+    }
+    Some((w, h, bgra))
+}
+
 /// Декодирует изображение в пред-скруглённый квадрат BGRA с premultiplied alpha
 /// для сверхбыстрой отрисовки через DrawBitmap без создания GPU-кистей.
 pub fn decode_cover_rounded_bgra(
@@ -557,9 +771,13 @@ pub fn decode_cover_rounded_bgra(
     size: u32,
     radius: f32,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let (w, h, mut bgra) = decode_cover_bgra(bytes, size)?;
+    let (w, h, mut bgra) = decode_cover_straight_bgra(bytes, size)?;
     let half = size as f32 * 0.5;
-    let r = radius.min(half);
+    let r = if radius.is_finite() {
+        radius.clamp(0.0, half)
+    } else {
+        0.0
+    };
     for py_i in 0..h {
         let fy = (py_i as f32 + 0.5 - half).abs() - (half - r);
         for px_i in 0..w {
@@ -588,7 +806,10 @@ pub fn decode_cover_rounded_bgra(
 /// Учитывает насыщенность и отсекает около-чёрные пиксели, чтобы при красной
 /// середине и синих краях корректно брался именно синий цвет краёв.
 pub fn extract_border_color_bgra(w: u32, h: u32, bgra: &[u8]) -> [u8; 3] {
-    if w < 4 || h < 4 || bgra.len() < (w * h * 4) as usize {
+    let Some(needed) = bgra_len_checked(w, h) else {
+        return [230, 232, 245];
+    };
+    if w < 4 || h < 4 || bgra.len() < needed {
         return [230, 232, 245];
     }
     let border = (w.min(h) / 10).max(2);
@@ -662,12 +883,15 @@ pub fn extract_border_color_bgra(w: u32, h: u32, bgra: &[u8]) -> [u8; 3] {
 
 /// Извлекает палитру из `bands` цветов слева направо по обложке для эквалайзера (без фиолетовых подмен).
 pub fn extract_cover_eq_palette_bgra(w: u32, h: u32, bgra: &[u8], bands: usize) -> Vec<[u8; 3]> {
-    if w < 4 || h < 4 || bgra.len() < (w * h * 4) as usize || bands == 0 {
+    let Some(needed) = bgra_len_checked(w, h) else {
+        return vec![[215, 220, 232]; bands];
+    };
+    if w < 4 || h < 4 || bgra.len() < needed || bands == 0 {
         return vec![[215, 220, 232]; bands];
     }
 
-    let step_x = (w / 120).max(1).min(4);
-    let step_y = (h / 120).max(1).min(4);
+    let step_x = (w / 120).clamp(1, 4);
+    let step_y = (h / 120).clamp(1, 4);
     let mut cols: Vec<[f32; 3]> = Vec::with_capacity(bands);
 
     for i in 0..bands {
@@ -787,7 +1011,10 @@ pub const RADIAL_BARS: usize = 24;
 /// Снимает 24 цвета по окружности обложки (от 12 часов по часовой стрелке) для радиального эквалайзера.
 pub fn extract_ring_colors_bgra(w: u32, h: u32, bgra: &[u8]) -> [[u8; 3]; RADIAL_BARS] {
     let mut out = [[230, 232, 245]; RADIAL_BARS];
-    if w < 4 || h < 4 || bgra.len() < (w * h * 4) as usize {
+    let Some(needed) = bgra_len_checked(w, h) else {
+        return out;
+    };
+    if w < 4 || h < 4 || bgra.len() < needed {
         return out;
     }
     let base_edge = extract_border_color_bgra(w, h, bgra);
@@ -864,7 +1091,8 @@ pub fn build_directional_aura_bgra(
     bgra: &[u8],
     circular: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if w < 4 || h < 4 || bgra.len() < (w * h * 4) as usize {
+    let needed = bgra_len_checked(w, h)?;
+    if w < 4 || h < 4 || bgra.len() < needed {
         return None;
     }
     const SZ: usize = 64;
@@ -981,9 +1209,15 @@ pub fn decode_image_file_bgra_max(
     path: &Path,
     max_dim: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    if max_dim == 0 {
+        return None;
+    }
     let img = image::open(path).ok()?;
     let w = img.width();
     let h = img.height();
+    if w == 0 || h == 0 {
+        return None;
+    }
     let img = if w > max_dim || h > max_dim {
         img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
     } else {
@@ -1016,7 +1250,10 @@ pub fn decode_image_file_bgra_max(
 pub fn blur_bgra(w: u32, h: u32, src: &[u8], radius: u32) -> Vec<u8> {
     let wu = w as usize;
     let hu = h as usize;
-    if radius == 0 || wu == 0 || hu == 0 || src.len() < wu * hu * 4 {
+    let Some(needed) = bgra_len_checked(w, h) else {
+        return src.to_vec();
+    };
+    if radius == 0 || wu == 0 || hu == 0 || src.len() < needed {
         return src.to_vec();
     }
     let r = (radius as usize).min(wu.max(hu));
@@ -1122,7 +1359,8 @@ pub fn blur_bgra(w: u32, h: u32, src: &[u8], radius: u32) -> Vec<u8> {
 }
 
 pub fn format_time(secs: f32) -> String {
-    let s = secs.max(0.0).round() as u32;
+    let clean = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    let s = clean.round() as u32;
     let m = s / 60;
     let r = s % 60;
     format!("{m:02}:{r:02}")

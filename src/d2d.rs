@@ -112,12 +112,21 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 }
 
 pub const fn with_alpha_helper(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
+    let clamped = if a > 0.0 {
+        if a > 1.0 { 1.0 } else { a }
+    } else {
+        0.0
+    };
     D2D1_COLOR_F {
         r: c.r,
         g: c.g,
         b: c.b,
-        a: if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a },
+        a: clamped,
     }
+}
+
+pub const fn mul_alpha(c: D2D1_COLOR_F, factor: f32) -> D2D1_COLOR_F {
+    with_alpha_helper(c, c.a * factor)
 }
 
 pub fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
@@ -212,6 +221,10 @@ pub struct D2DContext {
     pub tf_small_center: IDWriteTextFormat,
     pub tf_mono_right: IDWriteTextFormat,
     pub tf_small_right: IDWriteTextFormat,
+    pub tf_regular_right: IDWriteTextFormat,
+    pub tf_semibold_right: IDWriteTextFormat,
+    pub tf_bold_right: IDWriteTextFormat,
+    pub tf_badge_right: IDWriteTextFormat,
     pub tf_lyric_active: IDWriteTextFormat,
     pub tf_lyric_dim: IDWriteTextFormat,
     pub tf_small_wrap: IDWriteTextFormat,
@@ -316,6 +329,10 @@ impl D2DContext {
                 tf_small_center: make_format(&dwrite, sans, loc, DWRITE_FONT_WEIGHT_REGULAR, 11.5, DWRITE_TEXT_ALIGNMENT_CENTER)?,
                 tf_mono_right: make_format(&dwrite, mono, loc, DWRITE_FONT_WEIGHT_REGULAR, 11.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
                 tf_small_right: make_format(&dwrite, sans, loc, DWRITE_FONT_WEIGHT_REGULAR, 11.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+                tf_regular_right: make_format(&dwrite, sans, loc, DWRITE_FONT_WEIGHT_REGULAR, 13.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+                tf_semibold_right: make_format(&dwrite, sans, loc, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+                tf_bold_right: make_format(&dwrite, sans, loc, DWRITE_FONT_WEIGHT_BOLD, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+                tf_badge_right: make_format(&dwrite, sans, loc, DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
                 tf_lyric_active: make_format_opts(&dwrite, sans, loc, DWRITE_FONT_WEIGHT_BOLD, 19.5, DWRITE_TEXT_ALIGNMENT_CENTER, true)?,
                 tf_lyric_dim: make_format_opts(&dwrite, sans, loc, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5, DWRITE_TEXT_ALIGNMENT_CENTER, true)?,
                 tf_small_wrap: make_format_opts(&dwrite, sans, loc, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
@@ -413,7 +430,7 @@ impl D2DContext {
 
     pub fn bind_dc(&self, hdc: windows::Win32::Graphics::Gdi::HDC, w: i32, h: i32) -> windows::core::Result<()> {
         let Some(dc_rt) = &self.dc_target else {
-            return Ok(());
+            return Err(windows::core::Error::from_win32());
         };
         unsafe {
             dc_rt.BindDC(
@@ -428,15 +445,26 @@ impl D2DContext {
         }
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
         if let Some(rt) = &self.hwnd_target {
             unsafe {
-                let _ = rt.Resize(&D2D_SIZE_U {
-                    width: width.max(1),
-                    height: height.max(1),
-                });
+                if rt
+                    .Resize(&D2D_SIZE_U {
+                        width: width.max(1),
+                        height: height.max(1),
+                    })
+                    .is_err()
+                {
+                    self.drop_target();
+                    return false;
+                }
             }
         }
+        true
+    }
+
+    pub fn clear_bitmap_brush_cache(&self) {
+        self.bitmap_brush_cache.borrow_mut().clear();
     }
 
     pub fn drop_target(&mut self) {
@@ -450,6 +478,14 @@ impl D2DContext {
     }
 
     pub fn create_bitmap_bgra(&self, w: u32, h: u32, data: &[u8]) -> Option<ID2D1Bitmap> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let pitch = w.checked_mul(4)?;
+        let needed = (pitch as usize).checked_mul(h as usize)?;
+        if data.len() < needed {
+            return None;
+        }
         let rt = self.target.as_ref()?;
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES {
@@ -463,7 +499,7 @@ impl D2DContext {
             rt.CreateBitmap(
                 D2D_SIZE_U { width: w, height: h },
                 Some(data.as_ptr() as *const _),
-                w * 4,
+                pitch,
                 &props,
             )
             .ok()
@@ -702,17 +738,23 @@ impl D2DContext {
 
     pub fn draw_card(&self, rect: RectF, r: f32, top: D2D1_COLOR_F, bot: D2D1_COLOR_F, border: D2D1_COLOR_F, highlight: D2D1_COLOR_F) {
         self.fill_round_grad(rect, r, top, bot);
-        self.draw_round_rect(rect, r, border, 1.0);
-        if highlight.a > 0.005 {
-            self.draw_line((rect.left + r, rect.top + 1.0), (rect.right - r, rect.top + 1.0), highlight, 1.0);
+        if border.a > 0.003 {
+            self.draw_round_rect(rect, r, border, 1.0);
+        }
+        let eff_r = r.min(rect.width().min(rect.height()) * 0.5);
+        if highlight.a > 0.005 && rect.width() > eff_r * 2.0 + 4.0 {
+            self.draw_line((rect.left + eff_r, rect.top + 1.0), (rect.right - eff_r, rect.top + 1.0), highlight, 1.0);
         }
     }
 
     pub fn draw_card_solid(&self, rect: RectF, r: f32, fill: D2D1_COLOR_F, border: D2D1_COLOR_F, highlight: D2D1_COLOR_F) {
         self.fill_round_rect(rect, r, fill);
-        self.draw_round_rect(rect, r, border, 1.0);
-        if highlight.a > 0.005 {
-            self.draw_line((rect.left + r, rect.top + 1.0), (rect.right - r, rect.top + 1.0), highlight, 1.0);
+        if border.a > 0.003 {
+            self.draw_round_rect(rect, r, border, 1.0);
+        }
+        let eff_r = r.min(rect.width().min(rect.height()) * 0.5);
+        if highlight.a > 0.005 && rect.width() > eff_r * 2.0 + 4.0 {
+            self.draw_line((rect.left + eff_r, rect.top + 1.0), (rect.right - eff_r, rect.top + 1.0), highlight, 1.0);
         }
     }
 
@@ -1289,10 +1331,12 @@ impl D2DContext {
         let tf = match (font, align) {
             (FontKind::Regular, HAlign::Left) => &self.tf_regular,
             (FontKind::Regular, HAlign::Center) => &self.tf_regular_center,
-            (FontKind::Regular, HAlign::Right) => &self.tf_small_right,
+            (FontKind::Regular, HAlign::Right) => &self.tf_regular_right,
             (FontKind::SemiBold, HAlign::Center) => &self.tf_semibold_center,
+            (FontKind::SemiBold, HAlign::Right) => &self.tf_semibold_right,
             (FontKind::SemiBold, _) => &self.tf_semibold,
             (FontKind::Bold, HAlign::Center) => &self.tf_bold_center,
+            (FontKind::Bold, HAlign::Right) => &self.tf_bold_right,
             (FontKind::Bold, _) => &self.tf_bold,
             (FontKind::Title, HAlign::Center) => &self.tf_title_center,
             (FontKind::Title, _) => &self.tf_title,
@@ -1305,6 +1349,7 @@ impl D2DContext {
             (FontKind::Small, HAlign::Center) => &self.tf_small_center,
             (FontKind::Small, HAlign::Right) => &self.tf_small_right,
             (FontKind::Badge, HAlign::Center) => &self.tf_badge_center,
+            (FontKind::Badge, HAlign::Right) => &self.tf_badge_right,
             (FontKind::Badge, _) => &self.tf_badge,
             (FontKind::LyricActive, _) => &self.tf_lyric_active,
             (FontKind::LyricDim, _) => &self.tf_lyric_dim,
@@ -1344,7 +1389,7 @@ impl D2DContext {
         let weight = if bold {
             DWRITE_FONT_WEIGHT_BOLD
         } else {
-            DWRITE_FONT_WEIGHT_SEMI_BOLD
+            DWRITE_FONT_WEIGHT_REGULAR
         };
         let halign = match align {
             HAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1386,7 +1431,8 @@ impl D2DContext {
         let (Some(rt), Some(b)) = (&self.target, self.brush(color)) else {
             return;
         };
-        let max_sz = max_size.max(min_size);
+        let min_sz = if min_size.is_finite() { min_size.clamp(6.0, 60.0) } else { 10.0 };
+        let max_sz = if max_size.is_finite() { max_size.max(min_sz).min(60.0) } else { min_sz };
         let box_w = rect.width().max(16.0);
         let box_h = rect.height().max(12.0);
         let mut h_val: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1398,7 +1444,7 @@ impl D2DContext {
             h_val,
             box_w.round() as u16,
             box_h.round() as u16,
-            (min_size * 2.0).round() as u16,
+            (min_sz * 2.0).round() as u16,
             (max_sz * 2.0).round() as u16,
             bold,
         );
@@ -1416,7 +1462,7 @@ impl D2DContext {
         let (sz, use_wrap) = if let Some(hit) = cached {
             hit
         } else {
-            let mut sz = (rect.height() * 0.42).clamp(min_size, max_sz);
+            let mut sz = (rect.height() * 0.42).clamp(min_sz, max_sz);
             let mut use_wrap = false;
             if let Some(tf_probe) = self.dyn_text_format(sz, bold, false, align) {
                 unsafe {
@@ -1424,20 +1470,22 @@ impl D2DContext {
                         let mut m = std::mem::zeroed();
                         if layout.GetMetrics(&mut m).is_ok() && m.width > box_w && m.width > 1.0 {
                             let scaled = sz * (box_w / m.width) * 0.96;
-                            if scaled < (min_size + 1.5) && box_h >= 34.0 && text.contains(' ') {
+                            if scaled < (min_sz + 1.5) && box_h >= 34.0 && text.contains(' ') {
                                 use_wrap = true;
-                                let mut wrap_sz = (box_h * 0.34).clamp(min_size, max_sz * 0.78);
+                                let wrap_hi = (max_sz * 0.78).max(min_sz);
+                                let mut wrap_sz = (box_h * 0.34).clamp(min_sz, wrap_hi);
                                 if let Some(tf_w) = self.dyn_text_format(wrap_sz, bold, true, align) {
                                     if let Ok(wl) = self.dwrite.CreateTextLayout(&buf, &tf_w, box_w, box_h * 2.0) {
                                         let mut wm = std::mem::zeroed();
                                         if wl.GetMetrics(&mut wm).is_ok() && wm.height > box_h && wm.height > 1.0 {
-                                            wrap_sz = (wrap_sz * (box_h / wm.height) * 0.94).clamp(min_size * 0.85, wrap_sz);
+                                            let w_lo = (min_sz * 0.85).min(wrap_sz);
+                                            wrap_sz = (wrap_sz * (box_h / wm.height) * 0.94).clamp(w_lo, wrap_sz);
                                         }
                                     }
                                 }
                                 sz = wrap_sz;
                             } else {
-                                sz = scaled.clamp(min_size, sz);
+                                sz = scaled.clamp(min_sz, sz.max(min_sz));
                             }
                         }
                     }

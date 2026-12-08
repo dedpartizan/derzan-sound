@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -17,11 +19,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
     LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowLongPtrW, ShowWindow,
     UpdateLayeredWindow, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    IDC_ARROW, IDC_HAND, IDC_SIZEALL, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
     ULW_ALPHA, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_USER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_SETCURSOR, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 #[link(name = "user32")]
@@ -45,8 +48,8 @@ const TME_LEAVE_FLAG: u32 = 0x0000_0002;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 use crate::d2d::{
-    lerp_color, rgba, with_alpha_helper, ButtonStyle, D2DContext, FontKind, HAlign, RectF,
-    COLOR_HIGHLIGHT, COLOR_MUTED, COLOR_TEXT,
+    lerp_color, mul_alpha, rgba, with_alpha_helper, ButtonStyle, D2DContext, FontKind, HAlign,
+    RectF, COLOR_HIGHLIGHT, COLOR_MUTED, COLOR_TEXT,
 };
 use crate::metadata::{self, RADIAL_BARS};
 
@@ -72,8 +75,11 @@ pub const PILL_CMD_BOOK_SCROLL: usize = 15;
 const CANVAS_W: i32 = 560;
 const CANVAS_H: i32 = 430;
 
+#[allow(dead_code)]
 pub const H_COMPACT_W: f32 = 382.0;
+#[allow(dead_code)]
 pub const H_COMPACT_H: f32 = 52.0;
+#[allow(dead_code)]
 const H_COMPACT_RAD: f32 = 26.0;
 const H_EXPANDED_W: f32 = 446.0;
 const H_EXPANDED_H: f32 = 112.0;
@@ -326,12 +332,16 @@ pub struct PillState {
     subtitle_slide_t: f32,
     prev_hovered: bool,
     prev_title: String,
+    prev_artist: String,
     prev_subtitle: String,
     prev_pos_tenths: i32,
+    prev_dur_tenths: i32,
     prev_vol_pct: i32,
     prev_playing: bool,
     prev_bg_sig: u64,
     prev_is_en: bool,
+    prev_mx: f32,
+    prev_my: f32,
     force_repaint: bool,
     last_render: std::time::Instant,
     dot_double_tap_pause: bool,
@@ -350,9 +360,12 @@ pub struct PillState {
     book_cover_cache: HashMap<usize, ID2D1Bitmap>,
     pending_book_covers: Vec<(usize, Option<(u32, u32, Vec<u8>)>)>,
     book_card_rects: [Option<RectF>; 5],
+    book_draw_order: Vec<usize>,
     book_hover_map: HashMap<usize, f32>,
     last_book_scroll_pos: f32,
-    last_seek_post: Instant,
+    last_seek_post: Option<Instant>,
+    last_vol_post: Option<Instant>,
+    last_vol_permille: isize,
     holding_seek: i8,
     drag_seek_frac: Option<f32>,
     anchor_x: f32,
@@ -369,6 +382,7 @@ pub struct PillState {
     cover_bmp: Option<ID2D1Bitmap>,
     aura_circle_bmp: Option<ID2D1Bitmap>,
     aura_rect_bmp: Option<ID2D1Bitmap>,
+    cover_raw: Option<(u32, u32, Vec<u8>)>,
     pending_cover: Option<(u32, u32, Vec<u8>)>,
     custom_bg_loaded_path: Option<String>,
     custom_bg_raw: Option<(u32, u32, Vec<u8>)>,
@@ -381,10 +395,77 @@ pub struct PillState {
     seek_vertical: bool,
     hit_zones: Vec<(RectF, PillAction)>,
     over_clickable: bool,
+    destroyed_flag: Arc<AtomicBool>,
+}
+
+impl Drop for PillState {
+    fn drop(&mut self) {
+        self.cover_bmp = None;
+        self.aura_circle_bmp = None;
+        self.aura_rect_bmp = None;
+        self.custom_bg_bmp = None;
+        self.custom_bg_raw = None;
+        self.cover_raw = None;
+        self.pending_cover = None;
+        self.book_cover_cache.clear();
+        self.pending_book_covers.clear();
+        self.book_hover_map.clear();
+        if let Some(d2d) = &mut self.d2d {
+            d2d.drop_target();
+        }
+        self.d2d = None;
+        unsafe {
+            if !self.mem_dc.is_null() {
+                if !self.old_obj.is_null() {
+                    SelectObject(self.mem_dc, self.old_obj);
+                    self.old_obj = ptr::null_mut();
+                }
+                if !self.dib.is_null() {
+                    DeleteObject(self.dib as HGDIOBJ);
+                    self.dib = ptr::null_mut();
+                }
+                DeleteDC(self.mem_dc);
+                self.mem_dc = ptr::null_mut();
+            }
+        }
+        self.destroyed_flag.store(true, Ordering::Release);
+    }
 }
 
 pub struct PillWindow {
     state_ptr: *mut PillState,
+    destroyed_flag: Arc<AtomicBool>,
+}
+
+impl Drop for PillWindow {
+    fn drop(&mut self) {
+        if !self.state_ptr.is_null() && !self.destroyed_flag.load(Ordering::Acquire) {
+            unsafe {
+                let hwnd = (*self.state_ptr).hwnd;
+                if !hwnd.is_null() {
+                    DestroyWindow(hwnd);
+                }
+            }
+        }
+        self.state_ptr = ptr::null_mut();
+    }
+}
+
+unsafe fn virtual_screen_bounds() -> (f32, f32, f32, f32) {
+    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if vw > 0 && vh > 0 {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f32;
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f32;
+        (vx, vy, vx + vw as f32, vy + vh as f32)
+    } else {
+        (
+            0.0,
+            0.0,
+            GetSystemMetrics(SM_CXSCREEN) as f32,
+            GetSystemMetrics(SM_CYSCREEN) as f32,
+        )
+    }
 }
 
 impl PillWindow {
@@ -436,6 +517,9 @@ impl PillWindow {
         RegisterClassExW(&wc);
 
         let mem_dc = CreateCompatibleDC(ptr::null_mut());
+        if mem_dc.is_null() {
+            return None;
+        }
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = CANVAS_W;
@@ -445,10 +529,14 @@ impl PillWindow {
         bmi.bmiHeader.biCompression = BI_RGB;
         let mut bits: *mut core::ffi::c_void = ptr::null_mut();
         let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if dib.is_null() {
+            DeleteDC(mem_dc);
+            return None;
+        }
         let old_obj = SelectObject(mem_dc, dib as HGDIOBJ);
 
         let sx = GetSystemMetrics(SM_CXSCREEN) as f32;
-        let sy = GetSystemMetrics(SM_CYSCREEN) as f32;
+        let vbounds = virtual_screen_bounds();
         let def_ax = sx * 0.5;
         let def_ay = 36.0;
         let (ax, ay) = clamp_anchor(
@@ -459,12 +547,13 @@ impl PillWindow {
             dot_sz,
             cw,
             ch,
-            sx,
-            sy,
+            false,
+            vbounds,
         );
         let init_wx = (ax - CANVAS_W as f32 * 0.5).round() as i32;
         let init_wy = (ay - CANVAS_H as f32 * 0.5).round() as i32;
 
+        let destroyed_flag = Arc::new(AtomicBool::new(false));
         let st = Box::new(PillState {
             hwnd: ptr::null_mut(),
             main_hwnd,
@@ -500,12 +589,16 @@ impl PillWindow {
             subtitle_slide_t: 1.0,
             prev_hovered: false,
             prev_title: String::new(),
+            prev_artist: String::new(),
             prev_subtitle: String::new(),
             prev_pos_tenths: -1,
+            prev_dur_tenths: -1,
             prev_vol_pct: -1,
             prev_playing: false,
             prev_bg_sig: 0,
             prev_is_en: false,
+            prev_mx: -1.0,
+            prev_my: -1.0,
             force_repaint: true,
             last_render: std::time::Instant::now(),
             dot_double_tap_pause: init_dot_double_tap_pause,
@@ -524,9 +617,12 @@ impl PillWindow {
             book_cover_cache: HashMap::new(),
             pending_book_covers: Vec::new(),
             book_card_rects: [None, None, None, None, None],
+            book_draw_order: Vec::new(),
             book_hover_map: HashMap::new(),
             last_book_scroll_pos: 1.0,
-            last_seek_post: Instant::now() - std::time::Duration::from_secs(1),
+            last_seek_post: None,
+            last_vol_post: None,
+            last_vol_permille: -1,
             holding_seek: 0,
             drag_seek_frac: None,
             anchor_x: ax,
@@ -543,6 +639,7 @@ impl PillWindow {
             cover_bmp: None,
             aura_circle_bmp: None,
             aura_rect_bmp: None,
+            cover_raw: None,
             pending_cover: None,
             custom_bg_loaded_path: None,
             custom_bg_raw: None,
@@ -555,6 +652,7 @@ impl PillWindow {
             seek_vertical: false,
             hit_zones: Vec::with_capacity(16),
             over_clickable: false,
+            destroyed_flag: destroyed_flag.clone(),
         });
         let ptr = Box::into_raw(st);
 
@@ -573,10 +671,15 @@ impl PillWindow {
             ptr as *const _,
         );
         if hwnd.is_null() {
-            drop(Box::from_raw(ptr));
+            if !destroyed_flag.load(Ordering::Acquire) {
+                drop(Box::from_raw(ptr));
+            }
             return None;
         }
-        Some(Self { state_ptr: ptr })
+        Some(Self {
+            state_ptr: ptr,
+            destroyed_flag,
+        })
     }
 
     pub unsafe fn is_visible(&self) -> bool {
@@ -702,11 +805,10 @@ impl PillWindow {
         let st = &*self.state_ptr;
         let init_o = if st.vertical { 1.0 } else { 0.0 };
         let (pw, ph, rad) = pill_dimensions(0.0, init_o, st.dot_mode, st.dot_size, st.compact_w, st.compact_h);
-        let sx = GetSystemMetrics(SM_CXSCREEN) as f32;
-        let sy = GetSystemMetrics(SM_CYSCREEN) as f32;
+        let (vx, vy, vr, vb) = virtual_screen_bounds();
         let margin = 8.0;
-        let left = (st.anchor_x - pw * 0.5).clamp(margin, (sx - pw - margin).max(margin));
-        let top = (st.anchor_y - ph * 0.5).clamp(margin, (sy - ph - margin).max(margin));
+        let left = (st.anchor_x - pw * 0.5).clamp(vx + margin, (vr - pw - margin).max(vx + margin));
+        let top = (st.anchor_y - ph * 0.5).clamp(vy + margin, (vb - ph - margin).max(vy + margin));
         (RectF::new(left, top, left + pw, top + ph), rad)
     }
 
@@ -725,17 +827,19 @@ impl PillWindow {
                 rad,
             )
         } else {
-            let init_o = if st.vertical { 1.0 } else { 0.0 };
-            let (cw, ch, rad) = pill_dimensions(0.0, init_o, st.dot_mode, st.dot_size, st.compact_w, st.compact_h);
-            let left = st.anchor_x - cw * 0.5;
-            let top = st.anchor_y - ch * 0.5;
-            (RectF::new(left, top, left + cw, top + ch), rad)
+            self.collapsed_screen_rect()
         }
     }
 
     pub unsafe fn hide(&self) {
-        let st = &mut *self.state_ptr;
-        if st.visible {
+        let (hwnd, main_hwnd, was_hold, was_seek, was_book) = {
+            let st = &mut *self.state_ptr;
+            if !st.visible {
+                return;
+            }
+            let was_hold = st.holding_seek != 0;
+            let was_seek = st.active_slider == Some(SliderKind::Seek) || st.drag_seek_frac.is_some();
+            let was_book = st.book_open;
             st.visible = false;
             st.expanded = false;
             st.hovered_inside = false;
@@ -752,10 +856,24 @@ impl PillWindow {
             st.book_cover_cache.clear();
             st.pending_book_covers.clear();
             st.book_card_rects = [None, None, None, None, None];
+            st.book_draw_order.clear();
             st.book_hover_map.clear();
             st.last_book_scroll_pos = 1.0;
-            ShowWindow(st.hwnd, SW_HIDE);
+            if let Some(d2d) = &st.d2d {
+                d2d.clear_bitmap_brush_cache();
+            }
+            (st.hwnd, st.main_hwnd, was_hold, was_seek, was_book)
+        };
+        if was_hold {
+            PostMessageW(main_hwnd, WM_APP_PILL_CMD, PILL_CMD_SEEK_HOLD_END, 0);
         }
+        if was_seek {
+            PostMessageW(main_hwnd, WM_APP_PILL_CMD, PILL_CMD_SCRUB_STATE, 0);
+        }
+        if was_book {
+            PostMessageW(main_hwnd, WM_APP_PILL_CMD, PILL_CMD_BOOK_TOGGLE, 0);
+        }
+        ShowWindow(hwnd, SW_HIDE);
     }
 
     pub unsafe fn set_cover_bgra(&self, w: u32, h: u32, bgra: Option<&[u8]>) {
@@ -763,7 +881,12 @@ impl PillWindow {
         st.cover_bmp = None;
         st.aura_circle_bmp = None;
         st.aura_rect_bmp = None;
-        st.pending_cover = bgra.map(|bytes| (w, h, bytes.to_vec()));
+        if let Some(d2d) = &st.d2d {
+            d2d.clear_bitmap_brush_cache();
+        }
+        let raw = bgra.map(|bytes| (w, h, bytes.to_vec()));
+        st.cover_raw = raw.clone();
+        st.pending_cover = raw;
         st.force_repaint = true;
         if st.visible {
             render_layered_pill(st);
@@ -865,6 +988,7 @@ impl PillWindow {
         }
         if !st.expanded && st.book_open {
             st.book_open = false;
+            PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_BOOK_TOGGLE, 0);
         }
         let book_target = if st.book_open && st.expanded { 1.0 } else { 0.0 };
         let b_alpha = 1.0 - (-10.0 * dt).exp();
@@ -876,11 +1000,22 @@ impl PillWindow {
         }
         let mut hov_idx: Option<usize> = None;
         if st.book_t > 0.15 {
-            for k in 0..5 {
-                if let Some(r) = st.book_card_rects[k] {
-                    if r.contains(cur_mx, cur_my) {
-                        hov_idx = st.snap.book_tracks.get(k).map(|(idx, _)| *idx);
-                        break;
+            if !st.book_draw_order.is_empty() {
+                for &k in st.book_draw_order.iter().rev() {
+                    if let Some(Some(r)) = st.book_card_rects.get(k) {
+                        if r.contains(cur_mx, cur_my) {
+                            hov_idx = st.snap.book_tracks.get(k).map(|(idx, _)| *idx);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for k in 0..5 {
+                    if let Some(r) = st.book_card_rects[k] {
+                        if r.contains(cur_mx, cur_my) {
+                            hov_idx = st.snap.book_tracks.get(k).map(|(idx, _)| *idx);
+                            break;
+                        }
                     }
                 }
             }
@@ -959,8 +1094,7 @@ impl PillWindow {
         }
 
         if !st.dragging {
-            let sx = GetSystemMetrics(SM_CXSCREEN) as f32;
-            let sy = GetSystemMetrics(SM_CYSCREEN) as f32;
+            let vbounds = virtual_screen_bounds();
             let (target_ax, target_ay) = clamp_anchor(
                 st.anchor_x,
                 st.anchor_y,
@@ -969,8 +1103,8 @@ impl PillWindow {
                 st.dot_size,
                 st.compact_w,
                 st.compact_h,
-                sx,
-                sy,
+                false,
+                vbounds,
             );
             let dx = target_ax - st.anchor_x;
             let dy = target_ay - st.anchor_y;
@@ -986,6 +1120,7 @@ impl PillWindow {
         }
 
         let pos_tenths = (st.snap.pos_secs * 10.0).round() as i32;
+        let dur_tenths = (st.snap.dur_secs * 10.0).round() as i32;
         let vol_pct = (st.snap.volume * 100.0).round() as i32;
         let bg_sig = {
             let mut h: u64 = ((st.snap.bg_color[0] as u64) << 16)
@@ -1000,48 +1135,61 @@ impl PillWindow {
             h = h.wrapping_mul(31).wrapping_add((st.snap.bg_fill_vpill_expanded * 200.0).round() as u64);
             h = h.wrapping_mul(31).wrapping_add(st.snap.eq_cover_color as u64);
             h = h.wrapping_mul(31).wrapping_add(((st.snap.dot_ring_color[0] as u64) << 16) | ((st.snap.dot_ring_color[1] as u64) << 8) | (st.snap.dot_ring_color[2] as u64));
+            h = h.wrapping_mul(31).wrapping_add(((st.snap.edge_rgb[0] as u64) << 16) | ((st.snap.edge_rgb[1] as u64) << 8) | (st.snap.edge_rgb[2] as u64));
+            h = h.wrapping_mul(31).wrapping_add(st.snap.book_tracks.len() as u64);
+            for (bi, _) in &st.snap.book_tracks {
+                h = h.wrapping_mul(31).wrapping_add(*bi as u64);
+            }
             for b in st.snap.bg_image_path.as_deref().unwrap_or("").as_bytes() {
                 h = h.wrapping_mul(131).wrapping_add(*b as u64);
             }
             h
         };
-        let need_repaint = st.force_repaint
+        let mouse_moved_inside = (st.hovered_inside || st.expanded)
+            && ((cur_mx - st.prev_mx).abs() > 1.0 || (cur_my - st.prev_my).abs() > 1.0);
+        let urgent_change = st.force_repaint
             || fast_moving
-            || passive_moving
-            || st.snap.is_playing
+            || bg_sig != st.prev_bg_sig
+            || st.dragging
+            || st.active_slider.is_some()
             || st.pending_cover.is_some()
             || !st.pending_book_covers.is_empty()
             || st.hovered_inside != st.prev_hovered
             || st.snap.title != st.prev_title
+            || st.snap.artist != st.prev_artist
             || st.snap.subtitle != st.prev_subtitle
-            || pos_tenths != st.prev_pos_tenths
+            || dur_tenths != st.prev_dur_tenths
             || vol_pct != st.prev_vol_pct
             || st.snap.is_playing != st.prev_playing
-            || bg_sig != st.prev_bg_sig
-            || st.snap.is_en != st.prev_is_en
-            || st.dragging
-            || st.active_slider.is_some();
+            || st.snap.is_en != st.prev_is_en;
+        let need_repaint = urgent_change
+            || passive_moving
+            || st.snap.is_playing
+            || pos_tenths != st.prev_pos_tenths
+            || mouse_moved_inside;
 
         if need_repaint {
-            let min_interval_ms = if spec_active || st.snap.is_playing { 14 } else { 32 };
-            let throttle_passive = !fast_moving
-                && !st.force_repaint
-                && bg_sig == st.prev_bg_sig
-                && !st.dragging
-                && st.active_slider.is_none()
-                && st.pending_cover.is_none()
-                && st.pending_book_covers.is_empty()
+            let min_interval_ms = if spec_active || st.snap.is_playing || mouse_moved_inside {
+                14
+            } else {
+                32
+            };
+            let throttle_passive = !urgent_change
                 && st.last_render.elapsed().as_millis() < min_interval_ms;
             if !throttle_passive {
                 st.force_repaint = false;
                 st.prev_hovered = st.hovered_inside;
                 st.prev_title = st.snap.title.clone();
+                st.prev_artist = st.snap.artist.clone();
                 st.prev_subtitle = st.snap.subtitle.clone();
                 st.prev_pos_tenths = pos_tenths;
+                st.prev_dur_tenths = dur_tenths;
                 st.prev_vol_pct = vol_pct;
                 st.prev_playing = st.snap.is_playing;
                 st.prev_bg_sig = bg_sig;
                 st.prev_is_en = st.snap.is_en;
+                st.prev_mx = cur_mx;
+                st.prev_my = cur_my;
                 render_layered_pill(st);
                 st.last_render = std::time::Instant::now();
             }
@@ -1049,11 +1197,14 @@ impl PillWindow {
         fast_moving
     }
 
-    pub unsafe fn destroy(self) {
-        let st = &*self.state_ptr;
-        if !st.hwnd.is_null() {
-            DestroyWindow(st.hwnd);
+    pub unsafe fn destroy(mut self) {
+        if !self.state_ptr.is_null() && !self.destroyed_flag.load(Ordering::Acquire) {
+            let hwnd = (*self.state_ptr).hwnd;
+            if !hwnd.is_null() {
+                DestroyWindow(hwnd);
+            }
         }
+        self.state_ptr = ptr::null_mut();
     }
 }
 
@@ -1065,10 +1216,16 @@ fn clamp_anchor(
     dot_size: f32,
     compact_w: f32,
     compact_h: f32,
-    sx: f32,
-    sy: f32,
+    expanded: bool,
+    vbounds: (f32, f32, f32, f32),
 ) -> (f32, f32) {
-    let (cw, ch) = if dot_mode {
+    let (cw, ch) = if expanded {
+        if vertical {
+            (V_EXPANDED_W, V_EXPANDED_H)
+        } else {
+            (H_EXPANDED_W, H_EXPANDED_H)
+        }
+    } else if dot_mode {
         let d = dot_size.clamp(12.0, 56.0);
         (d, d)
     } else if vertical {
@@ -1076,11 +1233,12 @@ fn clamp_anchor(
     } else {
         (compact_w.clamp(240.0, 500.0), compact_h.clamp(42.0, 80.0))
     };
+    let (vx, vy, vr, vb) = vbounds;
     let margin = 8.0;
-    let min_x = cw * 0.5 + margin;
-    let max_x = (sx - cw * 0.5 - margin).max(min_x);
-    let min_y = ch * 0.5 + margin;
-    let max_y = (sy - ch * 0.5 - margin).max(min_y);
+    let min_x = vx + cw * 0.5 + margin;
+    let max_x = (vr - cw * 0.5 - margin).max(min_x);
+    let min_y = vy + ch * 0.5 + margin;
+    let max_y = (vb - ch * 0.5 - margin).max(min_y);
     (ax.clamp(min_x, max_x), ay.clamp(min_y, max_y))
 }
 
@@ -1104,8 +1262,12 @@ unsafe fn apply_slider(st: &mut PillState, kind: SliderKind, mx: f32, my: f32) {
             st.drag_seek_frac = Some(frac);
             st.snap.pos_secs = frac * st.snap.dur_secs;
             render_layered_pill(st);
-            if st.last_seek_post.elapsed().as_millis() >= 25 {
-                st.last_seek_post = Instant::now();
+            let due = st
+                .last_seek_post
+                .map(|t| t.elapsed().as_millis() >= 25)
+                .unwrap_or(true);
+            if due {
+                st.last_seek_post = Some(Instant::now());
                 let permille = (frac * 1000.0).round() as isize;
                 PostMessageW(
                     st.main_hwnd,
@@ -1121,12 +1283,20 @@ unsafe fn apply_slider(st: &mut PillState, kind: SliderKind, mx: f32, my: f32) {
             st.snap.volume = frac;
             render_layered_pill(st);
             let permille = (frac * 1000.0).round() as isize;
-            PostMessageW(
-                st.main_hwnd,
-                WM_APP_PILL_CMD,
-                PILL_CMD_VOLUME_PERMILLE,
-                permille,
-            );
+            let due = st
+                .last_vol_post
+                .map(|t| t.elapsed().as_millis() >= 25)
+                .unwrap_or(true);
+            if permille != st.last_vol_permille && due {
+                st.last_vol_permille = permille;
+                st.last_vol_post = Some(Instant::now());
+                PostMessageW(
+                    st.main_hwnd,
+                    WM_APP_PILL_CMD,
+                    PILL_CMD_VOLUME_PERMILLE,
+                    permille,
+                );
+            }
         }
     }
 }
@@ -1149,6 +1319,95 @@ unsafe extern "system" fn pill_wnd_proc(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+
+    if msg == WM_DESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let boxed = Box::from_raw(ptr);
+        drop(boxed);
+        return 0;
+    }
+
+    if msg == WM_LBUTTONUP {
+        // Сначала сбрасываем состояние и читаем данные до ReleaseCapture(), чтобы избежать
+        // реентерабельного &mut aliasing при синхронном WM_CAPTURECHANGED.
+        enum UpAction {
+            None,
+            EndHold(HWND),
+            EndSeek(HWND, Option<f32>),
+            EndVol(HWND, isize),
+            DragMoved(HWND),
+            DotPendingExpand(HWND),
+            ToggleExpand,
+        }
+        let mut need_release = false;
+        let act = {
+            let st = &mut *ptr;
+            if st.holding_seek != 0 {
+                st.holding_seek = 0;
+                need_release = true;
+                UpAction::EndHold(st.main_hwnd)
+            } else if let Some(sk) = st.active_slider.take() {
+                need_release = true;
+                match sk {
+                    SliderKind::Seek => UpAction::EndSeek(st.main_hwnd, st.drag_seek_frac.take()),
+                    SliderKind::Volume => {
+                        let permille = (st.snap.volume.clamp(0.0, 1.0) * 1000.0).round() as isize;
+                        st.last_vol_permille = permille;
+                        UpAction::EndVol(st.main_hwnd, permille)
+                    }
+                }
+            } else if st.dragging {
+                st.dragging = false;
+                need_release = true;
+                if st.drag_moved {
+                    UpAction::DragMoved(st.main_hwnd)
+                } else if st.dot_mode && !st.expanded && st.dot_double_tap_pause {
+                    st.pending_dot_expand = Some(std::time::Instant::now());
+                    UpAction::DotPendingExpand(st.main_hwnd)
+                } else {
+                    st.expanded = !st.expanded;
+                    UpAction::ToggleExpand
+                }
+            } else {
+                UpAction::None
+            }
+        };
+        if need_release {
+            ReleaseCapture();
+        }
+        match act {
+            UpAction::None => {}
+            UpAction::EndHold(mh) => {
+                PostMessageW(mh, WM_APP_PILL_CMD, PILL_CMD_SEEK_HOLD_END, 0);
+            }
+            UpAction::EndSeek(mh, frac_opt) => {
+                if let Some(frac) = frac_opt {
+                    let permille = (frac * 1000.0).round() as isize;
+                    PostMessageW(mh, WM_APP_PILL_CMD, PILL_CMD_SEEK_PERMILLE, permille);
+                }
+                PostMessageW(mh, WM_APP_PILL_CMD, PILL_CMD_SCRUB_STATE, 0);
+            }
+            UpAction::EndVol(mh, permille) => {
+                PostMessageW(mh, WM_APP_PILL_CMD, PILL_CMD_VOLUME_PERMILLE, permille);
+            }
+            UpAction::DragMoved(mh) => {
+                PostMessageW(mh, WM_APP_PILL_CMD, PILL_CMD_LAYOUT_CHANGED, 0);
+            }
+            UpAction::DotPendingExpand(mh) => {
+                PostMessageW(mh, WM_APP_PILL_CMD, PILL_CMD_WAKE, 0);
+            }
+            UpAction::ToggleExpand => {
+                let p2 = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PillState;
+                if !p2.is_null() {
+                    let st2 = &mut *p2;
+                    render_layered_pill(st2);
+                    PostMessageW(st2.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_WAKE, 0);
+                }
+            }
+        }
+        return 0;
+    }
+
     let st = &mut *ptr;
 
     match msg {
@@ -1169,9 +1428,9 @@ unsafe extern "system" fn pill_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
+            let mx = (lparam & 0xFFFF) as i16 as f32;
+            let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
             if let Some(sk) = st.active_slider {
-                let mx = (lparam & 0xFFFF) as i16 as f32;
-                let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 apply_slider(st, sk, mx, my);
                 return 0;
             }
@@ -1184,8 +1443,7 @@ unsafe extern "system" fn pill_wnd_proc(
                         st.drag_moved = true;
                     }
                     if st.drag_moved {
-                        let sx = GetSystemMetrics(SM_CXSCREEN) as f32;
-                        let sy = GetSystemMetrics(SM_CYSCREEN) as f32;
+                        let vbounds = virtual_screen_bounds();
                         let (ax, ay) = clamp_anchor(
                             st.drag_orig_ax + dx,
                             st.drag_orig_ay + dy,
@@ -1194,8 +1452,8 @@ unsafe extern "system" fn pill_wnd_proc(
                             st.dot_size,
                             st.compact_w,
                             st.compact_h,
-                            sx,
-                            sy,
+                            st.expanded,
+                            vbounds,
                         );
                         st.anchor_x = ax;
                         st.anchor_y = ay;
@@ -1215,16 +1473,27 @@ unsafe extern "system" fn pill_wnd_proc(
                 TrackMouseEvent(&mut tme);
                 st.tracking_leave = true;
             }
+            let new_over = st.hit_zones.iter().any(|(r, _)| r.contains(mx, my));
+            let over_changed = new_over != st.over_clickable;
+            st.over_clickable = new_over;
             if !st.hovered_inside {
                 st.hovered_inside = true;
                 PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_WAKE, 0);
+            } else if over_changed || (st.expanded && st.last_render.elapsed().as_millis() >= 24) {
+                render_layered_pill(st);
+                st.last_render = std::time::Instant::now();
+                if st.book_t > 0.15 {
+                    PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_WAKE, 0);
+                }
             }
             0
         }
         WM_MOUSELEAVE_MSG => {
             st.tracking_leave = false;
+            st.over_clickable = false;
             if !st.dragging && st.hovered_inside {
                 st.hovered_inside = false;
+                render_layered_pill(st);
                 PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_WAKE, 0);
             }
             0
@@ -1239,8 +1508,13 @@ unsafe extern "system" fn pill_wnd_proc(
                 st.cur_pill_rect.right + pad,
                 st.cur_pill_rect.bottom + pad,
             );
-            if st.dot_mode && !st.expanded && st.dot_double_tap_pause && hit_body.contains(mx, my) {
+            if st.dot_mode
+                && st.dot_double_tap_pause
+                && (!st.expanded || st.expand_t < 0.85)
+                && hit_body.contains(mx, my)
+            {
                 st.pending_dot_expand = None;
+                st.expanded = false;
                 st.dot_tap_flash = 1.0;
                 PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_PLAY_PAUSE, 0);
                 render_layered_pill(st);
@@ -1317,12 +1591,15 @@ unsafe extern "system" fn pill_wnd_proc(
                         }
                         PillAction::Seek => {
                             st.active_slider = Some(SliderKind::Seek);
-                            st.last_seek_post = Instant::now() - std::time::Duration::from_secs(1);
+                            st.last_seek_post = None;
+                            PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_SCRUB_STATE, 1);
                             SetCapture(hwnd);
                             apply_slider(st, SliderKind::Seek, mx, my);
                         }
                         PillAction::Volume => {
                             st.active_slider = Some(SliderKind::Volume);
+                            st.last_vol_post = None;
+                            st.last_vol_permille = -1;
                             SetCapture(hwnd);
                             apply_slider(st, SliderKind::Volume, mx, my);
                         }
@@ -1358,45 +1635,6 @@ unsafe extern "system" fn pill_wnd_proc(
                     st.drag_orig_ax = st.anchor_x;
                     st.drag_orig_ay = st.anchor_y;
                     SetCapture(hwnd);
-                }
-            }
-            0
-        }
-        WM_LBUTTONUP => {
-            if st.holding_seek != 0 {
-                st.holding_seek = 0;
-                ReleaseCapture();
-                PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_SEEK_HOLD_END, 0);
-                return 0;
-            }
-            if let Some(sk) = st.active_slider.take() {
-                ReleaseCapture();
-                if sk == SliderKind::Seek {
-                    if let Some(frac) = st.drag_seek_frac.take() {
-                        let permille = (frac * 1000.0).round() as isize;
-                        PostMessageW(
-                            st.main_hwnd,
-                            WM_APP_PILL_CMD,
-                            PILL_CMD_SEEK_PERMILLE,
-                            permille,
-                        );
-                    }
-                    PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_SCRUB_STATE, 0);
-                }
-                return 0;
-            }
-            if st.dragging {
-                st.dragging = false;
-                ReleaseCapture();
-                if st.drag_moved {
-                    PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_LAYOUT_CHANGED, 0);
-                } else if st.dot_mode && !st.expanded && st.dot_double_tap_pause {
-                    st.pending_dot_expand = Some(std::time::Instant::now());
-                    PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_WAKE, 0);
-                } else {
-                    st.expanded = !st.expanded;
-                    render_layered_pill(st);
-                    PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_WAKE, 0);
                 }
             }
             0
@@ -1463,33 +1701,12 @@ unsafe extern "system" fn pill_wnd_proc(
         WM_MOUSEWHEEL => {
             if st.book_open && st.expanded {
                 let delta = ((wparam >> 16) as i16) as f32 / 120.0;
-                let d_dir: i8 = if delta > 0.0 { -1 } else { 1 };
-                PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_BOOK_SCROLL, d_dir as isize);
-                PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_WAKE, 0);
-            }
-            0
-        }
-        WM_DESTROY => {
-            st.cover_bmp = None;
-            st.aura_circle_bmp = None;
-            st.aura_rect_bmp = None;
-            st.custom_bg_bmp = None;
-            st.custom_bg_raw = None;
-            st.book_cover_cache.clear();
-            st.pending_book_covers.clear();
-            st.book_hover_map.clear();
-            st.d2d = None;
-            if !st.mem_dc.is_null() {
-                if !st.old_obj.is_null() {
-                    SelectObject(st.mem_dc, st.old_obj);
+                if delta != 0.0 {
+                    let d_dir: i8 = if delta > 0.0 { -1 } else { 1 };
+                    PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_BOOK_SCROLL, d_dir as isize);
+                    PostMessageW(st.main_hwnd, WM_APP_PILL_CMD, PILL_CMD_WAKE, 0);
                 }
-                if !st.dib.is_null() {
-                    DeleteObject(st.dib as HGDIOBJ);
-                }
-                DeleteDC(st.mem_dc);
             }
-            drop(Box::from_raw(ptr));
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1558,12 +1775,13 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
         let pulse_vis = ((0.40 - e_smooth) / 0.40).clamp(0.0, 1.0) * e_slide;
         if pulse_vis > 0.01 {
             let dot_r = dot_sz * 0.5;
+            let pulse_cy = input.center_y + slide_dy;
             if matches!(input.dot_pulse_style, DotPulseStyle::Glow | DotPulseStyle::Both) {
                 let glow_mul = if input.dot_pulse_style == DotPulseStyle::Both { 0.65 } else { 1.0 };
                 let reach = (10.0 + dot_sz * 0.56) * lvl * drive;
                 if let Some(aura) = input.aura_circle_bmp {
                     let cx = input.center_x;
-                    let cy = input.center_y;
+                    let cy = pulse_cy;
                     let h1 = dot_r * 1.95 + reach * 0.85;
                     let a1 = ((0.78 + 0.22 * lvl) * pulse_vis * op_m * glow_mul).clamp(0.0, 1.0);
                     d2d.draw_bitmap_fast(aura, RectF::new(cx - h1, cy - h1, cx + h1, cy + h1), a1);
@@ -1576,13 +1794,13 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
                     let [er, eg, eb] = input.snap.edge_rgb;
                     let pa = pulse_vis * op_m * (0.45 + 0.55 * lvl) * glow_mul;
                     let reach_fb = (7.0 + dot_sz * 0.46) * lvl * drive;
-                    d2d.fill_circle(input.center_x, input.center_y, dot_r + reach_fb, rgba(er, eg, eb, 0.09 * pa));
-                    d2d.fill_circle(input.center_x, input.center_y, dot_r + reach_fb * 0.68, rgba(er, eg, eb, 0.16 * pa));
-                    d2d.fill_circle(input.center_x, input.center_y, dot_r + reach_fb * 0.36, rgba(er, eg, eb, 0.28 * pa));
+                    d2d.fill_circle(input.center_x, pulse_cy, dot_r + reach_fb, rgba(er, eg, eb, 0.09 * pa));
+                    d2d.fill_circle(input.center_x, pulse_cy, dot_r + reach_fb * 0.68, rgba(er, eg, eb, 0.16 * pa));
+                    d2d.fill_circle(input.center_x, pulse_cy, dot_r + reach_fb * 0.36, rgba(er, eg, eb, 0.28 * pa));
                     let ring_a = (0.42 + 0.38 * bass.max(if input.is_preview { 0.45 } else { 0.0 })) * pa;
                     d2d.draw_circle(
                         input.center_x,
-                        input.center_y,
+                        pulse_cy,
                         dot_r + reach_fb * 0.78,
                         rgba(er, eg, eb, ring_a),
                         1.5,
@@ -1590,7 +1808,7 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
                 }
             }
             if matches!(input.dot_pulse_style, DotPulseStyle::Bars | DotPulseStyle::Both) {
-                draw_radial_spectrum_pulse(d2d, input, dot_r, lvl, sharp, pulse_vis, op_m);
+                draw_radial_spectrum_pulse(d2d, input, pulse_cy, dot_r, lvl, sharp, pulse_vis, op_m);
             }
         }
     }
@@ -1651,8 +1869,8 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
         rad,
         tint_top,
         tint_bot,
-        base_border,
-        with_alpha_helper(COLOR_HIGHLIGHT, op_m),
+        rgba(0, 0, 0, 0.0),
+        mul_alpha(COLOR_HIGHLIGHT, op_m),
     );
 
     if let Some(bg_bmp) = input.custom_bg_bmp {
@@ -1993,6 +2211,7 @@ pub fn render_pill_card(d2d: &D2DContext, input: &PillRenderInput<'_>) -> PillRe
 fn draw_radial_spectrum_pulse(
     d2d: &D2DContext,
     input: &PillRenderInput<'_>,
+    pulse_cy: f32,
     dot_r: f32,
     lvl: f32,
     sharp: f32,
@@ -2000,7 +2219,7 @@ fn draw_radial_spectrum_pulse(
     op_m: f32,
 ) {
     let cx = input.center_x;
-    let cy = input.center_y;
+    let cy = pulse_cy;
     let dot_sz = dot_r * 2.0;
     let inner_r = dot_r + 3.5;
     let max_bar_len = (10.0 + dot_sz * 0.58) * lvl;
@@ -2354,7 +2573,7 @@ fn render_book_cascade(
                 rgba(22, 22, 29, 0.985 * depth_op),
                 rgba(11, 11, 16, 0.985 * depth_op),
                 rgba(255, 255, 255, (0.16 + 0.30 * hov_w) * depth_op),
-                with_alpha_helper(COLOR_HIGHLIGHT, depth_op),
+                mul_alpha(COLOR_HIGHLIGHT, depth_op),
             );
 
             let cov_r = RectF::new(
@@ -2512,7 +2731,7 @@ fn render_book_cascade(
                 rgba(22, 22, 29, 0.985 * depth_op),
                 rgba(11, 11, 16, 0.985 * depth_op),
                 rgba(255, 255, 255, (0.16 + 0.30 * hov_w) * depth_op),
-                with_alpha_helper(COLOR_HIGHLIGHT, depth_op),
+                mul_alpha(COLOR_HIGHLIGHT, depth_op),
             );
 
             let top_pad = 7.0 + (kf_pos.clamp(0.0, 1.0)) * 6.0;
@@ -2582,6 +2801,7 @@ unsafe fn render_layered_pill(st: &mut PillState) {
     if st.custom_bg_loaded_path != st.snap.bg_image_path {
         st.custom_bg_loaded_path = st.snap.bg_image_path.clone();
         st.custom_bg_bmp = None;
+        d2d.clear_bitmap_brush_cache();
         st.custom_bg_raw = st
             .snap
             .bg_image_path
@@ -2591,6 +2811,7 @@ unsafe fn render_layered_pill(st: &mut PillState) {
     }
     if st.custom_bg_raw.is_some() && (st.custom_bg_bmp.is_none() || st.custom_bg_blur_px != desired_blur_px) {
         if let Some((bw, bh, ref raw)) = st.custom_bg_raw {
+            d2d.clear_bitmap_brush_cache();
             let blurred;
             let bytes: &[u8] = if desired_blur_px > 0 {
                 blurred = metadata::blur_bgra(bw, bh, raw, desired_blur_px);
@@ -2604,6 +2825,7 @@ unsafe fn render_layered_pill(st: &mut PillState) {
     }
 
     if let Some((cw, ch, bytes)) = st.pending_cover.take() {
+        d2d.clear_bitmap_brush_cache();
         st.cover_bmp = d2d.create_bitmap_bgra(cw, ch, &bytes);
         st.aura_circle_bmp = metadata::build_directional_aura_bgra(cw, ch, &bytes, true)
             .and_then(|(aw, ah, ab)| d2d.create_bitmap_bgra(aw, ah, &ab));
@@ -2622,6 +2844,7 @@ unsafe fn render_layered_pill(st: &mut PillState) {
     if st.book_cover_cache.len() > 24 {
         let keep: Vec<usize> = st.snap.book_tracks.iter().map(|(i, _)| *i).collect();
         st.book_cover_cache.retain(|k, _| keep.contains(k));
+        d2d.clear_bitmap_brush_cache();
     }
 
     let dc_handle = std::mem::transmute::<HDC, windows::Win32::Graphics::Gdi::HDC>(st.mem_dc);
@@ -2629,13 +2852,6 @@ unsafe fn render_layered_pill(st: &mut PillState) {
         st.d2d = Some(d2d);
         return;
     }
-
-    let mut pt = POINT { x: -1, y: -1 };
-    if GetCursorPos(&mut pt) != 0 {
-        let _ = ScreenToClient(st.hwnd, &mut pt);
-    }
-    let mx = pt.x as f32;
-    let my = pt.y as f32;
 
     let (pw, ph, _) = pill_dimensions(
         st.expand_t,
@@ -2645,33 +2861,55 @@ unsafe fn render_layered_pill(st: &mut PillState) {
         st.compact_w,
         st.compact_h,
     );
-    let sx = GetSystemMetrics(SM_CXSCREEN) as f32;
-    let sy = GetSystemMetrics(SM_CYSCREEN) as f32;
+    let (vx, vy, vr, vb) = virtual_screen_bounds();
     let margin = 8.0;
-    let screen_left = (st.anchor_x - pw * 0.5).clamp(margin, (sx - pw - margin).max(margin));
-    let screen_top = (st.anchor_y - ph * 0.5).clamp(margin, (sy - ph - margin).max(margin));
+    let screen_left = (st.anchor_x - pw * 0.5).clamp(vx + margin, (vr - pw - margin).max(vx + margin));
+    let screen_top = (st.anchor_y - ph * 0.5).clamp(vy + margin, (vb - ph - margin).max(vy + margin));
 
     let pl = (CANVAS_W as f32 - pw) * 0.5;
     let pt_y = (CANVAS_H as f32 - ph) * 0.5;
     st.win_x = (screen_left - pl).round() as i32;
     st.win_y = (screen_top - pt_y).round() as i32;
 
+    let mut pt = POINT { x: -10000, y: -10000 };
+    let (mx, my) = if GetCursorPos(&mut pt) != 0 {
+        ((pt.x - st.win_x) as f32, (pt.y - st.win_y) as f32)
+    } else {
+        (-1.0, -1.0)
+    };
+
     let e_slide = 1.0 - (1.0 - st.slide_t).powi(3);
-    let book_side_left = st.anchor_x > sx * 0.62;
+    let book_side_left = st.anchor_x > vx + (vr - vx) * 0.62;
     let book_cov_refs: [Option<&ID2D1Bitmap>; 5] = [
-        st.snap.book_tracks.get(0).and_then(|(i, _)| st.book_cover_cache.get(i)),
+        st.snap.book_tracks.first().and_then(|(i, _)| st.book_cover_cache.get(i)),
         st.snap.book_tracks.get(1).and_then(|(i, _)| st.book_cover_cache.get(i)),
         st.snap.book_tracks.get(2).and_then(|(i, _)| st.book_cover_cache.get(i)),
         st.snap.book_tracks.get(3).and_then(|(i, _)| st.book_cover_cache.get(i)),
         st.snap.book_tracks.get(4).and_then(|(i, _)| st.book_cover_cache.get(i)),
     ];
     let book_hov_arr: [f32; 5] = [
-        st.snap.book_tracks.get(0).and_then(|(i, _)| st.book_hover_map.get(i).copied()).unwrap_or(0.0),
+        st.snap.book_tracks.first().and_then(|(i, _)| st.book_hover_map.get(i).copied()).unwrap_or(0.0),
         st.snap.book_tracks.get(1).and_then(|(i, _)| st.book_hover_map.get(i).copied()).unwrap_or(0.0),
         st.snap.book_tracks.get(2).and_then(|(i, _)| st.book_hover_map.get(i).copied()).unwrap_or(0.0),
         st.snap.book_tracks.get(3).and_then(|(i, _)| st.book_hover_map.get(i).copied()).unwrap_or(0.0),
         st.snap.book_tracks.get(4).and_then(|(i, _)| st.book_hover_map.get(i).copied()).unwrap_or(0.0),
     ];
+    // Вычисляем порядок отрисовки карточек книжки для согласованного Z-order при hover
+    let bk_cnt = st.snap.book_tracks.len().min(5);
+    let mut bk_order: Vec<usize> = (0..bk_cnt).rev().collect();
+    bk_order.sort_by(|&a, &b| {
+        let ha = book_hov_arr[a];
+        let hb = book_hov_arr[b];
+        let a_hi = ha > 0.05;
+        let b_hi = hb > 0.05;
+        match (a_hi, b_hi) {
+            (false, false) => b.cmp(&a),
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            (true, true) => ha.partial_cmp(&hb).unwrap_or(std::cmp::Ordering::Equal),
+        }
+    });
+    st.book_draw_order = bk_order;
     d2d.begin_draw_transparent();
 
     let out = render_pill_card(
@@ -2727,8 +2965,20 @@ unsafe fn render_layered_pill(st: &mut PillState) {
     st.book_card_rects = out.book_card_rects;
     st.over_clickable = st.hit_zones.iter().any(|(r, _)| r.contains(mx, my));
 
-    let _ = d2d.end_draw();
+    let ok = d2d.end_draw();
     st.d2d = Some(d2d);
+    if !ok {
+        st.cover_bmp = None;
+        st.aura_circle_bmp = None;
+        st.aura_rect_bmp = None;
+        st.custom_bg_bmp = None;
+        st.book_cover_cache.clear();
+        if st.pending_cover.is_none() {
+            st.pending_cover = st.cover_raw.clone();
+        }
+        st.force_repaint = true;
+        return;
+    }
 
     let dst_pt = POINT { x: st.win_x, y: st.win_y };
     let src_pt = POINT { x: 0, y: 0 };
@@ -2967,7 +3217,14 @@ fn render_horizontal_pill(
             HAlign::Left,
         );
         let sub_rect = RectF::new(text_l, t_y + t_h - 1.0, text_r, t_y + t_h - 1.0 + s_h);
-        if !dot_mode && e_smooth < 0.15 && smooth_subtitles && slide_e < 0.999 && !prev_subtitle.is_empty() && !snap.subtitle.is_empty() {
+        if !dot_mode
+            && snap.is_playing
+            && e_smooth < 0.15
+            && smooth_subtitles
+            && slide_e < 0.999
+            && !prev_subtitle.is_empty()
+            && !snap.subtitle.is_empty()
+        {
             d2d.push_clip(sub_rect);
             let old_dy = dir_sign * 14.0 * slide_e;
             let new_dy = -dir_sign * 14.0 * (1.0 - slide_e);
@@ -3410,7 +3667,7 @@ fn draw_pill_volume(
 
 fn draw_mini_eq(d2d: &D2DContext, x: f32, cy: f32, snap: &PillSnapshot, op: f32) {
     const MINI_BAND_IDX: [usize; 5] = [1, 5, 10, 15, 20];
-    for i in 0..5 {
+    for (i, &band_idx) in MINI_BAND_IDX.iter().enumerate() {
         let v = if snap.is_playing {
             snap.bars[i].clamp(0.10, 1.0)
         } else {
@@ -3419,7 +3676,7 @@ fn draw_mini_eq(d2d: &D2DContext, x: f32, cy: f32, snap: &PillSnapshot, op: f32)
         let bh = (v * 18.0).max(3.5);
         let bx = x + i as f32 * 5.2;
         let col = if snap.eq_cover_color {
-            let [r, g, b] = snap.eq_colors[MINI_BAND_IDX[i]];
+            let [r, g, b] = snap.eq_colors[band_idx];
             lerp_color(rgba(r, g, b, 0.45 * op), rgba(r, g, b, op), v)
         } else {
             lerp_color(rgba(180, 180, 195, 0.55 * op), rgba(250, 250, 250, op), v)
