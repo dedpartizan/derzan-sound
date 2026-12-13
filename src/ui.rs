@@ -877,6 +877,27 @@ fn save_state(st: &AppState) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnlineFilter {
+    All,
+    Catalog,
+    SoundCloud,
+    YouTube,
+    Lyrics,
+}
+
+impl OnlineFilter {
+    fn index(self) -> f32 {
+        match self {
+            OnlineFilter::All => 0.0,
+            OnlineFilter::Catalog => 1.0,
+            OnlineFilter::SoundCloud => 2.0,
+            OnlineFilter::YouTube => 3.0,
+            OnlineFilter::Lyrics => 4.0,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum HitAction {
     SearchBox,
@@ -949,9 +970,13 @@ pub(crate) enum HitAction {
     OnlineDoSearch,
     OnlineClearSearch,
     OnlineTogglePlay(String),
+    OnlineStopPreview,
     OnlineDownload(String),
     OnlineSelectLrc(usize),
+    OnlineClearSelectedLrc,
     OnlineAttachLrcCurrent(usize),
+    OnlineSetFilter(OnlineFilter),
+    OnlineQuickQuery(String),
     FindLyricsForCurrent,
     RetryAutoLyrics,
     DeleteCurrentLyrics,
@@ -1345,10 +1370,18 @@ pub(crate) struct UiState {
     online_covers: HashMap<String, Option<ID2D1Bitmap>>,
     preview_audio: AudioEngine,
     online_playing_uid: Option<String>,
+    online_preview_paused: bool,
+    online_preview_starting_until: Option<Instant>,
+    online_preview_error: Option<String>,
+    online_preview_track_cache: Option<online::OnlineTrack>,
+    online_preview_spec: [f32; 12],
     online_preview_vol: f32,
-    online_col_scroll: [f32; 4],
-    online_col_max_scroll: [f32; 4],
-    online_col_rects: [RectF; 4],
+    online_filter: OnlineFilter,
+    online_filter_anim: f32,
+    online_list_scroll: f32,
+    online_list_scroll_target: f32,
+    online_list_max_scroll: f32,
+    online_list_rect: RectF,
     online_seek_bars: Vec<(String, RectF)>,
     online_vol_bars: Vec<(String, RectF)>,
     online_dragging_seek: Option<(String, RectF)>,
@@ -1849,6 +1882,11 @@ impl UiState {
         let Some(t) = self.tracks.get(idx).cloned() else {
             return;
         };
+        if self.online_playing_uid.is_some()
+            || self.preview_audio.shared.is_playing.load(Ordering::Relaxed)
+        {
+            self.stop_online_preview();
+        }
         self.current_idx = Some(idx);
         self.crossfade_triggered = false;
         self.pending_seek = None;
@@ -2143,8 +2181,9 @@ impl UiState {
         self.online_lyrics_err = None;
         self.selected_online_lrc = None;
         self.online_lrc_status = None;
-        self.online_col_scroll = [0.0; 4];
-        self.online_col_max_scroll = [0.0; 4];
+        self.online_list_scroll = 0.0;
+        self.online_list_scroll_target = 0.0;
+        self.online_list_max_scroll = 0.0;
         online::spawn_search_all(
             q,
             self.online_search_id,
@@ -3341,24 +3380,109 @@ impl UiState {
         None
     }
 
+    fn find_online_track_cloned(&self, uid: &str) -> Option<online::OnlineTrack> {
+        for col in self.online_results.iter() {
+            if let Some(t) = col.iter().find(|x| x.uid == uid) {
+                return Some(t.clone());
+            }
+        }
+        if let Some(ref cached) = self.online_preview_track_cache {
+            if cached.uid == uid {
+                return Some(cached.clone());
+            }
+        }
+        None
+    }
+
+    fn stop_online_preview(&mut self) {
+        self.online_preview_req_id.fetch_add(1, Ordering::Relaxed);
+        for col in self.online_results.iter_mut() {
+            for t in col.iter_mut() {
+                t.preview_loading = false;
+            }
+        }
+        self.preview_audio.set_scrubbing(false);
+        self.preview_audio.stop();
+        self.online_playing_uid = None;
+        self.online_preview_paused = false;
+        self.online_preview_starting_until = None;
+        self.online_preview_error = None;
+        self.online_preview_track_cache = None;
+        self.online_preview_spec = [0.0; 12];
+        self.ensure_anim_timer(true);
+    }
+
+    fn start_preview_audio_file(&mut self, uid: String, path: PathBuf, track_dur_hint: f32) {
+        self.audio.set_paused(true);
+        if let Ok(mut g) = self.preview_audio.shared.last_error.lock() {
+            *g = None;
+        }
+        self.online_playing_uid = Some(uid);
+        self.online_preview_paused = false;
+        self.online_preview_error = None;
+        self.online_preview_starting_until = Some(Instant::now() + std::time::Duration::from_millis(850));
+        self.preview_audio.set_volume(self.online_preview_vol);
+        // Превью всегда ~30–35 сек: не передаём полную длительность песни (например 230с),
+        // чтобы PCM-кеш включился гарантированно и полоска перемотки соответствовала файлу превью.
+        let hint = if track_dur_hint.is_finite() && track_dur_hint > 0.5 {
+            track_dur_hint.min(35.0)
+        } else {
+            30.0
+        };
+        self.preview_audio.play(path, hint);
+        self.ensure_anim_timer(true);
+    }
+
     fn toggle_online_preview(&mut self, uid: &str) {
         if self.online_playing_uid.as_deref() == Some(uid) {
             let playing = self.preview_audio.shared.is_playing.load(Ordering::Relaxed);
-            self.preview_audio.set_paused(playing);
-            self.ensure_anim_timer(true);
-            return;
+            if playing {
+                self.preview_audio.set_paused(true);
+                self.online_preview_paused = true;
+                self.online_preview_starting_until = None;
+                self.ensure_anim_timer(true);
+                return;
+            }
+            if self.online_preview_paused {
+                self.audio.set_paused(true);
+                self.preview_audio.set_paused(false);
+                self.online_preview_paused = false;
+                self.online_preview_starting_until = Some(Instant::now() + std::time::Duration::from_millis(500));
+                self.ensure_anim_timer(true);
+                return;
+            }
+            let still_starting = self
+                .online_preview_starting_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+            if still_starting {
+                return;
+            }
+            // Воспроизведение уже завершилось или упало — перезапускаем с начала ниже
+            self.online_playing_uid = None;
         }
-        let Some(track) = self.find_online_track_mut(uid).cloned() else {
+
+        let Some(track) = self.find_online_track_cloned(uid) else {
             return;
         };
+
+        // Снимаем флаг загрузки со старых треков, т.к. новый запрос их отменит
+        for col in self.online_results.iter_mut() {
+            for t in col.iter_mut() {
+                if t.uid != uid {
+                    t.preview_loading = false;
+                }
+            }
+        }
+        self.online_preview_error = None;
+        self.online_preview_track_cache = Some(track.clone());
+
         if let Some(ref local) = track.local_preview {
-            self.online_preview_req_id.fetch_add(1, Ordering::Relaxed);
-            self.audio.set_paused(true);
-            self.online_playing_uid = Some(track.uid.clone());
-            self.preview_audio.set_volume(self.online_preview_vol);
-            self.preview_audio.play(local.clone(), track.duration_secs);
-            self.ensure_anim_timer(true);
-            return;
+            if local.is_file() {
+                self.online_preview_req_id.fetch_add(1, Ordering::Relaxed);
+                self.start_preview_audio_file(track.uid.clone(), local.clone(), track.duration_secs);
+                return;
+            }
         }
         if track.preview_loading {
             return;
@@ -3366,6 +3490,12 @@ impl UiState {
         if let Some(t) = self.find_online_track_mut(uid) {
             t.preview_loading = true;
             t.error = None;
+        }
+        if let Some(ref mut c) = self.online_preview_track_cache {
+            if c.uid == uid {
+                c.preview_loading = true;
+                c.error = None;
+            }
         }
         let req_id = self
             .online_preview_req_id
@@ -3383,7 +3513,7 @@ impl UiState {
     }
 
     fn download_online_track(&mut self, uid: &str) {
-        let Some(track) = self.find_online_track_mut(uid).cloned() else {
+        let Some(track) = self.find_online_track_cloned(uid) else {
             return;
         };
         if track.downloading || track.downloaded {
@@ -3392,6 +3522,12 @@ impl UiState {
         if let Some(t) = self.find_online_track_mut(uid) {
             t.downloading = true;
             t.error = None;
+        }
+        if let Some(ref mut c) = self.online_preview_track_cache {
+            if c.uid == uid {
+                c.downloading = true;
+                c.error = None;
+            }
         }
         let attached_lrc = self
             .selected_online_lrc
@@ -3466,7 +3602,7 @@ impl UiState {
                 } => {
                     let is_latest = req_id == self.online_preview_req_id.load(Ordering::Relaxed);
                     let dur_hint = self
-                        .find_online_track_mut(&uid)
+                        .find_online_track_cloned(&uid)
                         .map(|t| t.duration_secs)
                         .unwrap_or(30.0);
                     match path {
@@ -3476,17 +3612,33 @@ impl UiState {
                                 t.local_preview = Some(p.clone());
                                 t.error = None;
                             }
+                            if let Some(ref mut c) = self.online_preview_track_cache {
+                                if c.uid == uid {
+                                    c.preview_loading = false;
+                                    c.local_preview = Some(p.clone());
+                                    c.error = None;
+                                }
+                            }
                             if auto_play && is_latest {
-                                self.audio.set_paused(true);
-                                self.online_playing_uid = Some(uid);
-                                self.preview_audio.set_volume(self.online_preview_vol);
-                                self.preview_audio.play(p, dur_hint);
+                                self.start_preview_audio_file(uid, p, dur_hint);
                             }
                         }
                         Err(e) => {
                             if let Some(t) = self.find_online_track_mut(&uid) {
                                 t.preview_loading = false;
-                                t.error = Some(e);
+                                t.error = Some(e.clone());
+                            }
+                            if let Some(ref mut c) = self.online_preview_track_cache {
+                                if c.uid == uid {
+                                    c.preview_loading = false;
+                                    c.error = Some(e.clone());
+                                }
+                            }
+                            if is_latest {
+                                self.online_playing_uid = None;
+                                self.online_preview_paused = false;
+                                self.online_preview_starting_until = None;
+                                self.online_preview_error = Some(e);
                             }
                         }
                     }
@@ -3498,12 +3650,25 @@ impl UiState {
                             t.downloaded = true;
                             t.error = None;
                         }
+                        if let Some(ref mut c) = self.online_preview_track_cache {
+                            if c.uid == uid {
+                                c.downloading = false;
+                                c.downloaded = true;
+                                c.error = None;
+                            }
+                        }
                         need_rescan = true;
                     }
                     Err(e) => {
                         if let Some(t) = self.find_online_track_mut(&uid) {
                             t.downloading = false;
-                            t.error = Some(e);
+                            t.error = Some(e.clone());
+                        }
+                        if let Some(ref mut c) = self.online_preview_track_cache {
+                            if c.uid == uid {
+                                c.downloading = false;
+                                c.error = Some(e);
+                            }
                         }
                     }
                 },
@@ -3605,6 +3770,39 @@ impl UiState {
     fn step_animations(&mut self) {
         if self.preview_audio.shared.track_ended.swap(false, Ordering::Relaxed) {
             self.online_playing_uid = None;
+            self.online_preview_paused = false;
+            self.online_preview_starting_until = None;
+        }
+        let preview_err = self
+            .preview_audio
+            .shared
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(err) = preview_err {
+            if let Some(uid) = self.online_playing_uid.take() {
+                if let Some(t) = self.find_online_track_mut(&uid) {
+                    t.preview_loading = false;
+                    t.error = Some(err.clone());
+                }
+                if let Some(ref mut c) = self.online_preview_track_cache {
+                    if c.uid == uid {
+                        c.preview_loading = false;
+                        c.error = Some(err.clone());
+                    }
+                }
+            }
+            self.online_preview_paused = false;
+            self.online_preview_starting_until = None;
+            self.online_preview_error = Some(err);
+        }
+        if self.preview_audio.shared.is_playing.load(Ordering::Relaxed) {
+            self.online_preview_starting_until = None;
+        } else if let Some(until) = self.online_preview_starting_until {
+            if Instant::now() >= until {
+                self.online_preview_starting_until = None;
+            }
         }
         if self.audio.shared.track_ended.swap(false, Ordering::Relaxed) {
             if self.state.repeat == RepeatMode::One {
@@ -4401,6 +4599,70 @@ impl UiState {
             || (pill_visible && (playing || spec_alive))
             || (eq_preview_vis && self.state.eq_color_mode != EqColorMode::Monochrome);
 
+        let preview_audio_playing = self.preview_audio.shared.is_playing.load(Ordering::Relaxed);
+        let preview_starting = self
+            .online_preview_starting_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false);
+        let online_any_loading = self.right_tab == RightTab::Online
+            && (self.online_loading.iter().any(|&b| b)
+                || self.online_lyrics_loading
+                || self.online_preview_track_cache.as_ref().is_some_and(|t| t.preview_loading)
+                || self.online_results.iter().any(|col| col.iter().any(|t| t.preview_loading || t.downloading)));
+
+        // Плавный скролл и переключение фильтров в Онлайн-поиске
+        let online_s_diff = self.online_list_scroll_target - self.online_list_scroll;
+        let online_scroll_moving = online_s_diff.abs() > 0.25;
+        if online_scroll_moving {
+            self.online_list_scroll += online_s_diff * (1.0 - (-15.0 * dt).exp());
+        } else {
+            self.online_list_scroll = self.online_list_scroll_target;
+        }
+        let online_f_diff = self.online_filter.index() - self.online_filter_anim;
+        let online_filter_moving = online_f_diff.abs() > 0.002;
+        if online_filter_moving {
+            self.online_filter_anim += online_f_diff * (1.0 - (-14.0 * dt).exp());
+        } else {
+            self.online_filter_anim = self.online_filter.index();
+        }
+
+        // Мини-эквалайзер для предпрослушки в поиске
+        let mut preview_spec_alive = false;
+        if preview_audio_playing {
+            let mut raw = [0.0f32; crate::audio::BANDS];
+            self.preview_audio.shared.read_spectrum(&mut raw);
+            let atk = 1.0 - (-28.0 * dt).exp();
+            let rel = 1.0 - (-11.0 * dt).exp();
+            for i in 0..12 {
+                let target = ((raw[i * 2] + raw[i * 2 + 1]) * 0.5).clamp(0.0, 1.0);
+                let cur = self.online_preview_spec[i];
+                let next = if target > cur {
+                    cur + (target - cur) * atk
+                } else {
+                    cur + (target - cur) * rel
+                };
+                self.online_preview_spec[i] = next;
+                if next > 0.01 {
+                    preview_spec_alive = true;
+                }
+            }
+        } else {
+            let rel = 1.0 - (-12.0 * dt).exp();
+            for v in self.online_preview_spec.iter_mut() {
+                *v *= 1.0 - rel;
+                if *v > 0.006 {
+                    preview_spec_alive = true;
+                } else {
+                    *v = 0.0;
+                }
+            }
+        }
+
+        self.high_fps_needed = self.high_fps_needed
+            || online_scroll_moving
+            || online_filter_moving
+            || (main_visible && (preview_audio_playing || preview_starting || preview_spec_alive));
+
         let want_hi_res = self.anim_running && self.high_fps_needed;
         if want_hi_res && !self.timer_period_active {
             unsafe { timeBeginPeriod(1); }
@@ -4410,9 +4672,13 @@ impl UiState {
             self.timer_period_active = false;
         }
 
-        let preview_audio_playing = self.preview_audio.shared.is_playing.load(Ordering::Relaxed);
         if !playing
             && !preview_audio_playing
+            && !preview_starting
+            && !preview_spec_alive
+            && !online_scroll_moving
+            && !online_filter_moving
+            && !online_any_loading
             && !scroll_moving
             && !tab_moving
             && !group_drop_moving
@@ -5425,10 +5691,18 @@ unsafe fn run_window() {
         online_covers: HashMap::new(),
         preview_audio,
         online_playing_uid: None,
+        online_preview_paused: false,
+        online_preview_starting_until: None,
+        online_preview_error: None,
+        online_preview_track_cache: None,
+        online_preview_spec: [0.0; 12],
         online_preview_vol: 0.75,
-        online_col_scroll: [0.0; 4],
-        online_col_max_scroll: [0.0; 4],
-        online_col_rects: [RectF::new(0.0, 0.0, 0.0, 0.0); 4],
+        online_filter: OnlineFilter::All,
+        online_filter_anim: 0.0,
+        online_list_scroll: 0.0,
+        online_list_scroll_target: 0.0,
+        online_list_max_scroll: 0.0,
+        online_list_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
         online_seek_bars: Vec::new(),
         online_vol_bars: Vec::new(),
         online_dragging_seek: None,
@@ -6568,11 +6842,12 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 for (uid, r) in ui.online_seek_bars.clone().iter() {
-                    let hit_r = RectF::new(r.left - 3.0, r.top - 7.0, r.right + 3.0, r.bottom + 7.0);
+                    let hit_r = RectF::new(r.left - 3.0, r.top - 8.0, r.right + 3.0, r.bottom + 8.0);
                     if hit_r.contains(mx, my) {
                         if ui.online_playing_uid.as_deref() == Some(uid.as_str()) {
                             let frac = ((mx - r.left) / r.width().max(1.0)).clamp(0.0, 1.0);
                             let dur = ui.preview_audio.shared.duration_secs().max(1.0);
+                            ui.preview_audio.set_scrubbing(true);
                             ui.preview_audio.seek(frac * dur);
                             ui.online_dragging_seek = Some((uid.clone(), *r));
                             SetCapture(hwnd);
@@ -7140,6 +7415,9 @@ unsafe extern "system" fn window_proc(
                     HitAction::OnlineTogglePlay(uid) => {
                         ui.toggle_online_preview(&uid);
                     }
+                    HitAction::OnlineStopPreview => {
+                        ui.stop_online_preview();
+                    }
                     HitAction::OnlineDownload(uid) => {
                         ui.download_online_track(&uid);
                     }
@@ -7150,8 +7428,29 @@ unsafe extern "system" fn window_proc(
                             ui.selected_online_lrc = Some(lrc_idx);
                         }
                     }
+                    HitAction::OnlineClearSelectedLrc => {
+                        ui.selected_online_lrc = None;
+                    }
                     HitAction::OnlineAttachLrcCurrent(lrc_idx) => {
                         ui.attach_online_lrc_to_current(lrc_idx);
+                    }
+                    HitAction::OnlineSetFilter(flt) => {
+                        if ui.online_filter != flt {
+                            ui.online_filter = flt;
+                            ui.online_list_scroll = 0.0;
+                            ui.online_list_scroll_target = 0.0;
+                            ui.ensure_anim_timer(true);
+                        }
+                    }
+                    HitAction::OnlineQuickQuery(q) => {
+                        ui.online_query = q;
+                        ui.online_cur = TextCursor {
+                            pos: ui.online_query.chars().count(),
+                            anchor: None,
+                            scroll_x: 0.0,
+                        };
+                        ui.online_search_focused = false;
+                        ui.start_online_search();
                     }
                     HitAction::FindLyricsForCurrent => {
                         if let Some(cur) = ui.current_idx {
@@ -7553,6 +7852,7 @@ unsafe extern "system" fn window_proc(
                 need_repaint = true;
             }
             if ui.online_dragging_seek.take().is_some() || ui.online_dragging_vol.take().is_some() {
+                ui.preview_audio.set_scrubbing(false);
                 need_release = true;
                 need_repaint = true;
             }
@@ -7655,6 +7955,7 @@ unsafe extern "system" fn window_proc(
             ui.studio_finish_drag(true);
             ui.online_dragging_seek = None;
             ui.online_dragging_vol = None;
+            ui.preview_audio.set_scrubbing(false);
             let mut need_save = false;
             let drag_flags: [&mut bool; 19] = [
                 &mut ui.dragging_dot_size,
@@ -7760,15 +8061,12 @@ unsafe extern "system" fn window_proc(
                         InvalidateRect(hwnd, ptr::null(), 0);
                         return 0;
                     }
-                } else {
-                    for c in 0..4 {
-                        if ui.online_col_rects[c].contains(mx, my) {
-                            ui.online_col_scroll[c] = (ui.online_col_scroll[c] - delta * 72.0)
-                                .clamp(0.0, ui.online_col_max_scroll[c]);
-                            InvalidateRect(hwnd, ptr::null(), 0);
-                            return 0;
-                        }
-                    }
+                } else if ui.online_list_rect.contains(mx, my) {
+                    ui.online_list_scroll_target = (ui.online_list_scroll_target - delta * 92.0)
+                        .clamp(0.0, ui.online_list_max_scroll);
+                    ui.ensure_anim_timer(true);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                    return 0;
                 }
                 return 0;
             }
@@ -13797,6 +14095,51 @@ unsafe fn show_tray_menu(hwnd: HWND, ui: &UiState) {
 }
 
 
+fn online_source_style(src: online::OnlineSource, is_en: bool) -> (&'static str, D2D1_COLOR_F, D2D1_COLOR_F) {
+    match src {
+        online::OnlineSource::Mp3Catalog => (
+            if is_en { "DEEZER" } else { "КАТАЛОГ" },
+            rgba(162, 134, 255, 0.16),
+            rgba(212, 194, 255, 0.96),
+        ),
+        online::OnlineSource::SoundCloud => (
+            "SOUNDCLOUD",
+            rgba(255, 134, 72, 0.16),
+            rgba(255, 188, 148, 0.96),
+        ),
+        online::OnlineSource::YouTube => (
+            "YOUTUBE",
+            rgba(255, 90, 102, 0.16),
+            rgba(255, 162, 168, 0.96),
+        ),
+    }
+}
+
+fn collect_filtered_online_tracks(ui: &UiState) -> Vec<online::OnlineTrack> {
+    match ui.online_filter {
+        OnlineFilter::All => {
+            // Умное чередование: Каталог (мгновенное превью) -> SoundCloud (полные треки/ремиксы) -> YouTube
+            let order = [0usize, 2, 1];
+            let max_len = order.iter().map(|&i| ui.online_results[i].len()).max().unwrap_or(0);
+            let mut out = Vec::with_capacity(
+                ui.online_results[0].len() + ui.online_results[1].len() + ui.online_results[2].len(),
+            );
+            for idx in 0..max_len {
+                for &src_i in &order {
+                    if let Some(tr) = ui.online_results[src_i].get(idx) {
+                        out.push(tr.clone());
+                    }
+                }
+            }
+            out
+        }
+        OnlineFilter::Catalog => ui.online_results[0].clone(),
+        OnlineFilter::SoundCloud => ui.online_results[2].clone(),
+        OnlineFilter::YouTube => ui.online_results[1].clone(),
+        OnlineFilter::Lyrics => Vec::new(),
+    }
+}
+
 fn paint_online_panel(d2d: &D2DContext, ui: &mut UiState, mx: f32, my: f32) {
     let is_en = ui.state.language.is_en();
     let lr = ui.list_rect;
@@ -13804,63 +14147,130 @@ fn paint_online_panel(d2d: &D2DContext, ui: &mut UiState, mx: f32, my: f32) {
     ui.online_seek_bars.clear();
     ui.online_vol_bars.clear();
     ui.import_list_rect = RectF::new(0.0, 0.0, 0.0, 0.0);
+    ui.online_list_rect = RectF::new(0.0, 0.0, 0.0, 0.0);
 
-    // Переключатель режима: Поиск по сервисам | Импорт: Яндекс / Spotify / SoundCloud
-    let b_mode_search = RectF::new(lr.left, lr.top + 2.0, lr.left + 168.0, lr.top + 30.0);
-    let b_mode_import = RectF::new(b_mode_search.right + 8.0, lr.top + 2.0, b_mode_search.right + 286.0, lr.top + 30.0);
+    // ── 1. Верхняя капсула режимов: Поиск треков | Импорт плейлиста + статус LRC ──
+    let cap_w = (if is_en { 310.0_f32 } else { 326.0_f32 }).min(lr.width());
+    let cap_r = RectF::new(lr.left, lr.top, lr.left + cap_w, lr.top + 32.0);
+    d2d.fill_round_rect(cap_r, 10.0, rgba(255, 255, 255, 0.04));
+    d2d.draw_round_rect(cap_r, 10.0, rgba(255, 255, 255, 0.08), 1.0);
+
+    let half_w = (cap_r.width() - 6.0) * 0.5;
+    let b_mode_search = RectF::new(cap_r.left + 3.0, cap_r.top + 3.0, cap_r.left + 3.0 + half_w, cap_r.bottom - 3.0);
+    let b_mode_import = RectF::new(b_mode_search.right, cap_r.top + 3.0, cap_r.right - 3.0, cap_r.bottom - 3.0);
     let hs_m = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9090, b_mode_search.contains(mx, my));
     let hi_m = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9091, b_mode_import.contains(mx, my));
-    d2d.draw_button(
+
+    let active_pill = if !ui.online_import_mode { b_mode_search } else { b_mode_import };
+    d2d.fill_round_rect(active_pill, 7.5, COLOR_TEXT);
+
+    if ui.online_import_mode && hs_m > 0.02 {
+        d2d.fill_round_rect(b_mode_search, 7.5, rgba(255, 255, 255, 0.06 * hs_m));
+    }
+    if !ui.online_import_mode && hi_m > 0.02 {
+        d2d.fill_round_rect(b_mode_import, 7.5, rgba(255, 255, 255, 0.06 * hi_m));
+    }
+
+    d2d.draw_text(
+        if is_en { "Track Search" } else { "Поиск треков" },
         b_mode_search,
-        8.0,
-        hs_m,
-        if !ui.online_import_mode { ButtonStyle::Accent } else { ButtonStyle::Default },
-        if is_en { "Search services" } else { "Поиск по сервисам" },
         FontKind::Badge,
+        if !ui.online_import_mode { rgb(10, 10, 14) } else { lerp_color(COLOR_MUTED, COLOR_TEXT, hs_m) },
+        HAlign::Center,
     );
-    d2d.draw_button(
+    d2d.draw_text(
+        if is_en { "Import Link" } else { "Импорт по ссылке" },
         b_mode_import,
-        8.0,
-        hi_m,
-        if ui.online_import_mode { ButtonStyle::Accent } else { ButtonStyle::Default },
-        if is_en { "Import: Yandex / Spotify / SoundCloud" } else { "Импорт: Яндекс / Spotify / SoundCloud" },
         FontKind::Badge,
+        if ui.online_import_mode { rgb(10, 10, 14) } else { lerp_color(COLOR_MUTED, COLOR_TEXT, hi_m) },
+        HAlign::Center,
     );
     ui.hit_zones.push((9090, b_mode_search, HitAction::OnlineModeSearch));
     ui.hit_zones.push((9091, b_mode_import, HitAction::OnlineModeImport));
 
-    let content_top = lr.top + 38.0;
+    // Справа от капсулы: прикреплённый LRC-бейдж или компактная статистика
+    if !ui.online_import_mode && lr.right - cap_r.right > 130.0 {
+        if let Some(lrc_i) = ui.selected_online_lrc {
+            let lrc_label = ui
+                .online_lyrics
+                .get(lrc_i)
+                .map(|c| {
+                    let prefix = if is_en { "✓ LRC: " } else { "✓ LRC: " };
+                    let short: String = c.track_name.chars().take(20).collect();
+                    format!("{prefix}{short}")
+                })
+                .unwrap_or_else(|| if is_en { "✓ LRC attached" } else { "✓ LRC прикреплён" }.to_string());
+            let chip_w = (d2d.measure_text_width(&lrc_label, FontKind::Badge) + 34.0)
+                .clamp(120.0, (lr.right - cap_r.right - 12.0).max(120.0));
+            let chip_r = RectF::new(lr.right - chip_w, lr.top + 2.0, lr.right, lr.top + 30.0);
+            let hc = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9089, chip_r.contains(mx, my));
+            d2d.fill_round_rect(chip_r, 8.0, rgba(74, 212, 140, 0.15 + 0.08 * hc));
+            d2d.draw_round_rect(chip_r, 8.0, rgba(110, 232, 168, 0.36), 1.0);
+            d2d.draw_text(
+                &lrc_label,
+                RectF::new(chip_r.left + 10.0, chip_r.top, chip_r.right - 24.0, chip_r.bottom),
+                FontKind::Badge,
+                rgba(164, 245, 200, 0.98),
+                HAlign::Left,
+            );
+            d2d.draw_icon_close(chip_r.right - 13.0, (chip_r.top + chip_r.bottom) * 0.5, 4.2, rgba(164, 245, 200, 0.85));
+            ui.hit_zones.push((9089, chip_r, HitAction::OnlineClearSelectedLrc));
+        } else {
+            let total_tracks = ui.online_results[0].len() + ui.online_results[1].len() + ui.online_results[2].len();
+            let any_loading = ui.online_loading.iter().any(|&b| b) || ui.online_lyrics_loading;
+            let info_str = if any_loading {
+                if is_en { "Searching platforms…".to_string() } else { "Ищем на площадках…".to_string() }
+            } else if total_tracks > 0 {
+                if is_en {
+                    format!("{total_tracks} tracks  •  {} lyrics", ui.online_lyrics.len())
+                } else {
+                    format!("{total_tracks} треков  •  {} титров", ui.online_lyrics.len())
+                }
+            } else {
+                "Deezer • SoundCloud • YouTube • LRC".to_string()
+            };
+            d2d.draw_text(
+                &info_str,
+                RectF::new(cap_r.right + 12.0, lr.top, lr.right, lr.top + 32.0),
+                FontKind::Mono,
+                COLOR_FAINT,
+                HAlign::Right,
+            );
+        }
+    }
+
+    let content_top = lr.top + 42.0;
     if ui.online_import_mode {
         paint_online_import_panel(d2d, ui, lr, content_top, mx, my);
         return;
     }
 
-    // Верхняя строка поиска онлайн + кнопка Найти
-    let btn_go = RectF::new(lr.right - 96.0, content_top, lr.right, content_top + 34.0);
-    let box_r = RectF::new(lr.left, content_top, btn_go.left - 8.0, content_top + 34.0);
+    // ── 2. Hero-строка поиска (44px, аккуратная глубина и тактильная кнопка) ──
+    let search_h = 44.0;
+    let btn_go_w = 108.0;
+    let btn_go = RectF::new(lr.right - btn_go_w, content_top, lr.right, content_top + search_h);
+    let box_r = RectF::new(lr.left, content_top, btn_go.left - 10.0, content_top + search_h);
     ui.online_search_box_rect = box_r;
 
     let h_box = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9001, box_r.contains(mx, my));
+    let (sb_top, sb_bot) = ui.tint_card_grad(rgb(21, 22, 29), rgb(14, 15, 20));
+    d2d.fill_round_grad(box_r, 12.0, sb_top, sb_bot);
     let border = if ui.online_search_focused {
-        COLOR_TEXT
+        rgba(240, 242, 255, 0.62)
     } else {
-        lerp_color(COLOR_BORDER, COLOR_BORDER_LIGHT, h_box)
+        lerp_color(rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.24), h_box)
     };
-    d2d.fill_round_grad(box_r, 9.0, rgb(20, 20, 26), rgb(13, 13, 18));
-    d2d.draw_round_rect(box_r, 9.0, border, 1.0);
-    draw_search_icon(d2d, box_r.left + 15.0, box_r.top + 17.0, COLOR_MUTED);
-    let text_r = RectF::new(box_r.left + 32.0, box_r.top, box_r.right - 26.0, box_r.bottom);
+    d2d.draw_round_rect(box_r, 12.0, border, if ui.online_search_focused { 1.35 } else { 1.0 });
+
+    let icon_col = if ui.online_search_focused { COLOR_TEXT } else { COLOR_MUTED };
+    draw_search_icon(d2d, box_r.left + 18.0, box_r.top + search_h * 0.5, icon_col);
+
+    let text_r = RectF::new(box_r.left + 38.0, box_r.top, box_r.right - 34.0, box_r.bottom);
     ui.online_text_rect = text_r;
-    let ph = if ui.online_search_focused {
-        if is_en {
-            "Enter song title or artist and press Enter…"
-        } else {
-            "Введите название песни или артиста и нажмите Enter…"
-        }
-    } else if is_en {
-        "Find a song to preview and download…"
+    let ph = if is_en {
+        "Track name, artist, or lyrics — press Enter…"
     } else {
-        "Найти песню для прослушки и скачивания…"
+        "Название трека, артист или строчка — нажмите Enter…"
     };
     draw_editable_text(
         d2d,
@@ -13876,412 +14286,892 @@ fn paint_online_panel(d2d: &D2DContext, ui: &mut UiState, mx: f32, my: f32) {
     );
     ui.hit_zones.push((9001, box_r, HitAction::OnlineSearchBox));
     if !ui.online_query.is_empty() {
-        let clr_r = RectF::new(box_r.right - 24.0, box_r.top + 4.0, box_r.right - 4.0, box_r.bottom - 4.0);
-        d2d.draw_icon_close((clr_r.left + clr_r.right) * 0.5, (clr_r.top + clr_r.bottom) * 0.5, 5.2, COLOR_MUTED);
+        let clr_r = RectF::new(box_r.right - 32.0, box_r.top + 6.0, box_r.right - 6.0, box_r.bottom - 6.0);
+        let h_clr = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9002, clr_r.contains(mx, my));
+        if h_clr > 0.02 {
+            d2d.fill_round_rect(clr_r, 7.0, rgba(255, 255, 255, 0.08 * h_clr));
+        }
+        d2d.draw_icon_close(
+            (clr_r.left + clr_r.right) * 0.5,
+            (clr_r.top + clr_r.bottom) * 0.5,
+            5.0,
+            lerp_color(COLOR_MUTED, COLOR_TEXT, h_clr),
+        );
         ui.hit_zones.push((9002, clr_r, HitAction::OnlineClearSearch));
     }
 
+    let any_searching = ui.online_loading.iter().any(|&b| b);
     let h_go = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9003, btn_go.contains(mx, my));
-    d2d.draw_button(btn_go, 9.0, h_go, ButtonStyle::Accent, if is_en { "Search" } else { "Найти" }, FontKind::SemiBold);
+    d2d.draw_button(
+        btn_go,
+        12.0,
+        h_go,
+        ButtonStyle::Accent,
+        if any_searching {
+            if is_en { "Finding…" } else { "Поиск…" }
+        } else if is_en {
+            "Search"
+        } else {
+            "Найти"
+        },
+        FontKind::SemiBold,
+    );
     ui.hit_zones.push((9003, btn_go, HitAction::OnlineDoSearch));
 
-    // 4 столбика: MP3-Каталог, YouTube, SoundCloud, Субтитры (LRC)
-    let cols_top = content_top + 42.0;
-    let gap = 8.0;
-    let col_w = ((lr.width() - gap * 3.0) / 4.0).max(80.0);
-    let hdr_h = 28.0;
-    let card_h = 248.0;
+    // ── 3. Лента фильтров источников (вместо 4 тесных колонок) ──
+    let flt_top = content_top + search_h + 12.0;
+    let flt_h = 34.0;
+    let total_all = ui.online_results[0].len() + ui.online_results[1].len() + ui.online_results[2].len();
+    let flt_defs: [(OnlineFilter, &str, usize, bool); 5] = [
+        (OnlineFilter::All, if is_en { "All" } else { "Все" }, total_all, any_searching),
+        (OnlineFilter::Catalog, if is_en { "Catalog" } else { "Каталог" }, ui.online_results[0].len(), ui.online_loading[0]),
+        (OnlineFilter::SoundCloud, "SoundCloud", ui.online_results[2].len(), ui.online_loading[2]),
+        (OnlineFilter::YouTube, "YouTube", ui.online_results[1].len(), ui.online_loading[1]),
+        (OnlineFilter::Lyrics, if is_en { "Lyrics" } else { "Субтитры" }, ui.online_lyrics.len(), ui.online_lyrics_loading),
+    ];
+
+    let strip_w = lr.width().min(590.0);
+    let strip_r = RectF::new(lr.left, flt_top, lr.left + strip_w, flt_top + flt_h);
+    d2d.fill_round_rect(strip_r, 10.0, rgba(255, 255, 255, 0.03));
+    d2d.draw_round_rect(strip_r, 10.0, rgba(255, 255, 255, 0.06), 1.0);
+
+    let tab_w = (strip_r.width() - 6.0) / 5.0;
+    let glide_x = strip_r.left + 3.0 + ui.online_filter_anim.clamp(0.0, 4.0) * tab_w;
+    let glide_r = RectF::new(glide_x, strip_r.top + 3.0, glide_x + tab_w, strip_r.bottom - 3.0);
+    d2d.fill_round_rect(glide_r, 7.5, rgba(255, 255, 255, 0.13));
+    d2d.draw_round_rect(glide_r, 7.5, rgba(255, 255, 255, 0.18), 1.0);
+
+    for (ti, (flt, name, cnt, is_ld)) in flt_defs.iter().enumerate() {
+        let tr = RectF::new(
+            strip_r.left + 3.0 + ti as f32 * tab_w,
+            strip_r.top + 3.0,
+            strip_r.left + 3.0 + (ti + 1) as f32 * tab_w,
+            strip_r.bottom - 3.0,
+        );
+        let hf = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9020 + ti as u64, tr.contains(mx, my));
+        let act_w = (1.0 - (ui.online_filter_anim - ti as f32).abs()).clamp(0.0, 1.0);
+        if act_w < 0.2 && hf > 0.02 {
+            d2d.fill_round_rect(tr, 7.5, rgba(255, 255, 255, 0.04 * hf));
+        }
+        let lbl = if *is_ld {
+            format!("{name} …")
+        } else if *cnt > 0 {
+            format!("{name}  {cnt}")
+        } else {
+            (*name).to_string()
+        };
+        let col = lerp_color(lerp_color(COLOR_MUTED, COLOR_TEXT, hf * 0.6), COLOR_TEXT, act_w);
+        d2d.draw_text(&lbl, tr, FontKind::Badge, col, HAlign::Center);
+        ui.hit_zones.push((9020 + ti as u64, tr, HitAction::OnlineSetFilter(*flt)));
+    }
+
+    // ── 4. Определяем, нужна ли нижняя панель предпрослушки (Sticky Preview Dock) ──
+    let active_dock_track = ui
+        .online_playing_uid
+        .as_deref()
+        .and_then(|u| ui.find_online_track_cloned(u))
+        .or_else(|| ui.online_preview_track_cache.clone());
+    let show_dock = active_dock_track.is_some() || ui.online_preview_error.is_some();
+    let dock_h = 74.0;
+    let dock_gap = 10.0;
+
+    let body_top = flt_top + flt_h + 12.0;
+    let body_bottom = if show_dock {
+        (lr.bottom - dock_h - dock_gap).max(body_top + 80.0)
+    } else {
+        lr.bottom
+    };
+    let body_r = RectF::new(lr.left, body_top, lr.right, body_bottom);
+    ui.online_list_rect = body_r;
+
+    let preview_playing = ui.preview_audio.shared.is_playing.load(Ordering::Relaxed);
+    let has_selected_lrc = ui.selected_online_lrc.is_some();
+    let has_ever_searched = ui.online_search_id > 0;
+
+    // ── 5. Основная область результатов ──
+    if ui.online_filter == OnlineFilter::Lyrics {
+        paint_online_lyrics_view(d2d, ui, body_r, mx, my, is_en, has_ever_searched);
+    } else {
+        let tracks_list = collect_filtered_online_tracks(ui);
+        if tracks_list.is_empty() {
+            ui.online_list_max_scroll = 0.0;
+            ui.online_list_scroll = 0.0;
+            ui.online_list_scroll_target = 0.0;
+            paint_online_empty_or_loading(d2d, ui, body_r, mx, my, is_en, has_ever_searched);
+        } else {
+            let row_h = 68.0;
+            let row_gap = 6.0;
+            let total_h = (tracks_list.len() as f32 * (row_h + row_gap) - row_gap).max(0.0);
+            let max_s = (total_h - body_r.height()).max(0.0);
+            ui.online_list_max_scroll = max_s;
+            ui.online_list_scroll_target = ui.online_list_scroll_target.clamp(0.0, max_s);
+            ui.online_list_scroll = ui.online_list_scroll.clamp(0.0, max_s);
+
+            let sb_reserve = if max_s > 1.0 { 10.0 } else { 0.0 };
+            let list_inner_r = RectF::new(body_r.left, body_r.top, body_r.right - sb_reserve, body_r.bottom);
+
+            d2d.push_clip(body_r);
+            for (idx, tr) in tracks_list.iter().enumerate() {
+                let ry = body_r.top + idx as f32 * (row_h + row_gap) - ui.online_list_scroll;
+                if ry + row_h < body_r.top - 4.0 || ry > body_r.bottom + 4.0 {
+                    continue;
+                }
+                let row = RectF::new(list_inner_r.left, ry, list_inner_r.right, ry + row_h);
+                let hovered = body_r.contains(mx, my) && row.contains(mx, my);
+                let id_base = 91000 + (idx as u64) * 10;
+                let hw = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base, hovered);
+
+                let is_this_cur = ui.online_playing_uid.as_deref() == Some(tr.uid.as_str());
+                let is_this_playing = is_this_cur && preview_playing;
+
+                let (ct, cb) = ui.tint_card_grad(
+                    if is_this_cur {
+                        lerp_color(rgb(27, 28, 38), rgb(32, 34, 46), hw)
+                    } else {
+                        lerp_color(rgb(19, 20, 26), rgb(25, 26, 34), hw)
+                    },
+                    if is_this_cur {
+                        lerp_color(rgb(17, 18, 25), rgb(21, 22, 30), hw)
+                    } else {
+                        lerp_color(rgb(13, 14, 19), rgb(17, 18, 24), hw)
+                    },
+                );
+                let border_col = if is_this_cur {
+                    rgba(255, 255, 255, 0.34)
+                } else {
+                    lerp_color(rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.16), hw)
+                };
+                d2d.draw_card(row, 12.0, ct, cb, border_col, rgba(255, 255, 255, 0.04));
+
+                // Клик по самой карточке трека (кроме кнопки Скачать, которая добавляется позже поверх)
+                // сразу запускает / ставит на паузу предпрослушку
+                if let Some(clip_row) = row.intersect(body_r) {
+                    ui.hit_zones.push((id_base, clip_row, HitAction::OnlineTogglePlay(tr.uid.clone())));
+                }
+
+                if is_this_cur {
+                    let accent_bar = RectF::new(row.left + 1.5, row.top + 14.0, row.left + 4.5, row.bottom - 14.0);
+                    d2d.fill_round_rect(accent_bar, 1.5, COLOR_TEXT);
+                }
+
+                // Обложка 48x48 слева (клик по обложке тоже запускает превью!)
+                let av_sz = 48.0;
+                let av_r = RectF::new(row.left + 11.0, row.top + 10.0, row.left + 11.0 + av_sz, row.top + 10.0 + av_sz);
+                if let Some(Some(bmp)) = ui.online_covers.get(&tr.uid) {
+                    d2d.draw_bitmap_rounded(bmp, av_r, 9.0, 1.0);
+                } else {
+                    d2d.fill_round_grad(av_r, 9.0, rgb(32, 33, 44), rgb(18, 19, 26));
+                    let acx = (av_r.left + av_r.right) * 0.5;
+                    let acy = (av_r.top + av_r.bottom) * 0.5;
+                    d2d.draw_circle(acx, acy, 9.0, rgba(255, 255, 255, 0.22), 1.4);
+                    d2d.fill_circle(acx, acy, 2.6, rgba(255, 255, 255, 0.30));
+                }
+                d2d.draw_round_rect(av_r, 9.0, rgba(255, 255, 255, 0.14), 1.0);
+
+                // Оверлей Play/Pause на обложке при наведении или активности
+                let show_cov_overlay = hw > 0.06 || is_this_cur || tr.preview_loading;
+                if show_cov_overlay {
+                    let ov_alpha = if is_this_cur || tr.preview_loading { 0.56 } else { 0.52 * hw };
+                    d2d.fill_round_rect(av_r, 9.0, rgba(8, 8, 12, ov_alpha));
+                    let acx = (av_r.left + av_r.right) * 0.5;
+                    let acy = (av_r.top + av_r.bottom) * 0.5;
+                    let fg = rgba(255, 255, 255, if is_this_cur || tr.preview_loading { 0.96 } else { 0.92 * hw });
+                    if tr.preview_loading {
+                        d2d.draw_text("…", av_r, FontKind::SemiBold, fg, HAlign::Center);
+                    } else if is_this_playing {
+                        d2d.draw_icon_pause(acx, acy, 6.2, fg);
+                    } else {
+                        d2d.draw_icon_play(acx, acy, 6.6, fg);
+                    }
+                }
+                if let Some(clip_av) = av_r.intersect(body_r) {
+                    ui.hit_zones.push((id_base + 3, clip_av, HitAction::OnlineTogglePlay(tr.uid.clone())));
+                }
+
+                // Правая группа кнопок: [Длительность + мини-EQ] [▶ Превью] [⬇ Скачать]
+                let dl_w = if has_selected_lrc { 126.0 } else { 112.0 };
+                let btn_dl = RectF::new(row.right - 10.0 - dl_w, row.top + 17.0, row.right - 10.0, row.top + 51.0);
+                let btn_play = RectF::new(btn_dl.left - 8.0 - 34.0, row.top + 17.0, btn_dl.left - 8.0, row.top + 51.0);
+                let dur_w = if is_this_playing { 74.0 } else { 52.0 };
+                let dur_r = RectF::new(btn_play.left - 10.0 - dur_w, row.top + 16.0, btn_play.left - 10.0, row.top + 52.0);
+
+                // Кнопка Скачать
+                let h_dl = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base + 2, btn_dl.contains(mx, my));
+                if tr.downloaded {
+                    d2d.fill_round_rect(btn_dl, 9.0, rgba(74, 212, 140, 0.14));
+                    d2d.draw_round_rect(btn_dl, 9.0, rgba(110, 232, 168, 0.34), 1.0);
+                    d2d.draw_text(
+                        if is_en { "✓ Saved" } else { "✓ В папке" },
+                        btn_dl,
+                        FontKind::Badge,
+                        rgba(162, 244, 198, 0.96),
+                        HAlign::Center,
+                    );
+                } else {
+                    let (dl_lbl, dl_style) = if tr.downloading {
+                        (if is_en { "Saving…" } else { "Качаю…" }, ButtonStyle::Default)
+                    } else if tr.error.is_some() {
+                        (if is_en { "Retry" } else { "Повторить" }, ButtonStyle::Default)
+                    } else if has_selected_lrc {
+                        (if is_en { "Save + LRC" } else { "Скачать + LRC" }, ButtonStyle::Accent)
+                    } else {
+                        (if is_en { "Download" } else { "Скачать" }, ButtonStyle::SoftActive)
+                    };
+                    d2d.draw_button(btn_dl, 9.0, h_dl, dl_style, dl_lbl, FontKind::Badge);
+                    if let Some(clip_d) = btn_dl.intersect(body_r) {
+                        ui.hit_zones.push((id_base + 2, clip_d, HitAction::OnlineDownload(tr.uid.clone())));
+                    }
+                }
+
+                // Кнопка предпрослушки ▶ / ❚❚
+                let h_p = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base + 1, btn_play.contains(mx, my));
+                d2d.draw_button(
+                    btn_play,
+                    9.0,
+                    h_p,
+                    if is_this_cur { ButtonStyle::Accent } else { ButtonStyle::Default },
+                    if tr.preview_loading { "…" } else { "" },
+                    FontKind::Badge,
+                );
+                if !tr.preview_loading {
+                    let pcx = (btn_play.left + btn_play.right) * 0.5;
+                    let pcy = (btn_play.top + btn_play.bottom) * 0.5;
+                    let pfg = if is_this_cur { rgb(9, 9, 13) } else { COLOR_TEXT };
+                    if is_this_playing {
+                        d2d.draw_icon_pause(pcx, pcy, 5.4, pfg);
+                    } else {
+                        d2d.draw_icon_play(pcx, pcy, 5.8, pfg);
+                    }
+                }
+                if let Some(clip_p) = btn_play.intersect(body_r) {
+                    ui.hit_zones.push((id_base + 1, clip_p, HitAction::OnlineTogglePlay(tr.uid.clone())));
+                }
+
+                // Длительность + живой 3-полосный мини-эквалайзер для играющего трека
+                if is_this_playing {
+                    let eq_x = dur_r.left;
+                    let eq_base_y = row.top + 42.0;
+                    for b in 0..3 {
+                        let lvl = ui.online_preview_spec[b * 3 + 1].clamp(0.15, 1.0);
+                        let bh = (4.0 + lvl * 14.0).min(18.0);
+                        let br = RectF::new(eq_x + b as f32 * 5.0, eq_base_y - bh, eq_x + b as f32 * 5.0 + 3.0, eq_base_y);
+                        d2d.fill_round_rect(br, 1.5, COLOR_TEXT);
+                    }
+                }
+                let dur_str = if tr.duration_secs > 1.0 {
+                    metadata::format_time(tr.duration_secs)
+                } else {
+                    "--:--".to_string()
+                };
+                d2d.draw_text(&dur_str, dur_r, FontKind::Mono, if is_this_cur { COLOR_TEXT } else { COLOR_MUTED }, HAlign::Right);
+
+                // Центр строки: Название + (Бейдж источника • Артист / Статус / Ошибка)
+                let text_l = av_r.right + 12.0;
+                let text_r = (dur_r.left - 10.0).max(text_l + 60.0);
+
+                let main_title = if !tr.title.trim().is_empty() {
+                    tr.title.as_str()
+                } else {
+                    tr.full_title.as_str()
+                };
+                d2d.draw_text(
+                    main_title,
+                    RectF::new(text_l, row.top + 11.0, text_r, row.top + 33.0),
+                    FontKind::SemiBold,
+                    COLOR_TEXT,
+                    HAlign::Left,
+                );
+
+                // Нижняя мета-строка
+                let meta_y = row.top + 36.0;
+                let meta_h = 20.0;
+                let (src_lbl, src_bg, src_fg) = online_source_style(tr.source, is_en);
+                let badge_w = (d2d.measure_text_width(src_lbl, FontKind::Badge) + 14.0).clamp(52.0, 92.0);
+                let badge_r = RectF::new(text_l, meta_y + 1.0, (text_l + badge_w).min(text_r), meta_y + meta_h - 1.0);
+                d2d.fill_round_rect(badge_r, 5.5, src_bg);
+                d2d.draw_text(src_lbl, badge_r, FontKind::Badge, src_fg, HAlign::Center);
+
+                let mut sub_x = badge_r.right + 8.0;
+
+                // Пометка 30с для коротких Go+ превью SoundCloud
+                if tr.source == online::OnlineSource::SoundCloud
+                    && tr.duration_secs > 1.0
+                    && tr.duration_secs <= 31.5
+                    && sub_x + 48.0 < text_r
+                {
+                    let sn_lbl = if is_en { "30s" } else { "30с" };
+                    let sn_r = RectF::new(sub_x, meta_y + 1.0, sub_x + 32.0, meta_y + meta_h - 1.0);
+                    d2d.fill_round_rect(sn_r, 5.5, rgba(255, 200, 90, 0.14));
+                    d2d.draw_text(sn_lbl, sn_r, FontKind::Badge, rgba(246, 214, 134, 0.94), HAlign::Center);
+                    sub_x = sn_r.right + 8.0;
+                }
+
+                if sub_x + 20.0 < text_r {
+                    let sub_rect = RectF::new(sub_x, meta_y, text_r, meta_y + meta_h);
+                    if tr.preview_loading {
+                        d2d.draw_text(
+                            if is_en { "Loading preview…" } else { "Загружаем превью…" },
+                            sub_rect,
+                            FontKind::Small,
+                            rgba(186, 208, 255, 0.92),
+                            HAlign::Left,
+                        );
+                    } else if let Some(ref err) = tr.error {
+                        d2d.draw_text(err, sub_rect, FontKind::Small, rgba(255, 148, 146, 0.95), HAlign::Left);
+                    } else if !tr.artist.trim().is_empty() {
+                        d2d.draw_text(&tr.artist, sub_rect, FontKind::Small, COLOR_MUTED, HAlign::Left);
+                    } else {
+                        d2d.draw_text(&tr.full_title, sub_rect, FontKind::Small, COLOR_FAINT, HAlign::Left);
+                    }
+                }
+            }
+            d2d.pop_clip();
+
+            // Тонкий аккуратный скроллбар справа
+            if max_s > 1.0 {
+                let track_h = body_r.height();
+                let content_h = track_h + max_s;
+                let thumb_h = ((track_h / content_h) * track_h).clamp(28.0, track_h);
+                let frac = (ui.online_list_scroll / max_s).clamp(0.0, 1.0);
+                let thumb_y = body_r.top + frac * (track_h - thumb_h);
+                let sb_r = RectF::new(body_r.right - 5.0, thumb_y, body_r.right - 1.0, thumb_y + thumb_h);
+                d2d.fill_round_rect(sb_r, 2.0, rgba(255, 255, 255, 0.22));
+            }
+        }
+    }
+
+    // ── 6. Плавающая студийная панель предпрослушки (Sticky Preview Dock) ──
+    if show_dock {
+        let dock_r = RectF::new(lr.left, body_r.bottom + dock_gap, lr.right, lr.bottom);
+        paint_online_preview_dock(d2d, ui, dock_r, active_dock_track.as_ref(), mx, my, is_en);
+    }
+}
+
+fn paint_online_empty_or_loading(
+    d2d: &D2DContext,
+    ui: &mut UiState,
+    body_r: RectF,
+    mx: f32,
+    my: f32,
+    is_en: bool,
+    has_ever_searched: bool,
+) {
+    let any_loading = match ui.online_filter {
+        OnlineFilter::All => ui.online_loading.iter().any(|&b| b),
+        OnlineFilter::Catalog => ui.online_loading[0],
+        OnlineFilter::SoundCloud => ui.online_loading[2],
+        OnlineFilter::YouTube => ui.online_loading[1],
+        OnlineFilter::Lyrics => ui.online_lyrics_loading,
+    };
+    let specific_err = match ui.online_filter {
+        OnlineFilter::Catalog => ui.online_errors[0].as_deref(),
+        OnlineFilter::SoundCloud => ui.online_errors[2].as_deref(),
+        OnlineFilter::YouTube => ui.online_errors[1].as_deref(),
+        OnlineFilter::All => {
+            if ui.online_errors.iter().all(|e| e.is_some()) {
+                ui.online_errors[0].as_deref()
+            } else {
+                None
+            }
+        }
+        OnlineFilter::Lyrics => ui.online_lyrics_err.as_deref(),
+    };
+
+    if any_loading {
+        // Скелетоны загрузки (4 мягких горизонтальных карточки)
+        let row_h = 68.0;
+        let row_gap = 6.0;
+        for i in 0..4 {
+            let ry = body_r.top + i as f32 * (row_h + row_gap);
+            if ry + row_h > body_r.bottom {
+                break;
+            }
+            let row = RectF::new(body_r.left, ry, body_r.right, ry + row_h);
+            let alpha = 1.0 - i as f32 * 0.18;
+            d2d.fill_round_rect(row, 12.0, rgba(255, 255, 255, 0.03 * alpha));
+            d2d.draw_round_rect(row, 12.0, rgba(255, 255, 255, 0.05 * alpha), 1.0);
+            d2d.fill_round_rect(RectF::new(row.left + 11.0, row.top + 10.0, row.left + 59.0, row.top + 58.0), 9.0, rgba(255, 255, 255, 0.05 * alpha));
+            d2d.fill_round_rect(RectF::new(row.left + 72.0, row.top + 17.0, (row.left + 280.0 - i as f32 * 24.0).min(row.right - 140.0), row.top + 29.0), 5.0, rgba(255, 255, 255, 0.06 * alpha));
+            d2d.fill_round_rect(RectF::new(row.left + 72.0, row.top + 38.0, (row.left + 190.0).min(row.right - 140.0), row.top + 48.0), 5.0, rgba(255, 255, 255, 0.035 * alpha));
+        }
+        return;
+    }
+
+    if let Some(err) = specific_err {
+        let card_h = 116.0;
+        let cy = (body_r.top + body_r.bottom) * 0.5;
+        let card = RectF::new(body_r.left + 20.0, cy - card_h * 0.5, body_r.right - 20.0, cy + card_h * 0.5);
+        d2d.draw_card_solid(card, 14.0, rgba(34, 18, 22, 0.72), rgba(255, 115, 115, 0.28), rgba(255, 255, 255, 0.03));
+        d2d.draw_text(
+            if is_en { "Search failed" } else { "Не удалось выполнить поиск" },
+            RectF::new(card.left + 16.0, card.top + 22.0, card.right - 16.0, card.top + 46.0),
+            FontKind::SemiBold,
+            rgba(255, 175, 175, 0.96),
+            HAlign::Center,
+        );
+        d2d.draw_text(
+            err,
+            RectF::new(card.left + 16.0, card.top + 50.0, card.right - 16.0, card.bottom - 16.0),
+            FontKind::SmallWrap,
+            COLOR_MUTED,
+            HAlign::Center,
+        );
+        return;
+    }
+
+    if has_ever_searched && !ui.online_query.trim().is_empty() {
+        d2d.draw_text(
+            if is_en { "Nothing found in this source — try another tab or query" } else { "В этом источнике пусто — попробуй другую вкладку или запрос" },
+            body_r,
+            FontKind::SmallWrap,
+            COLOR_FAINT,
+            HAlign::Center,
+        );
+        return;
+    }
+
+    // Приветственное состояние поиска (чистое, с быстрыми примерами в 1 клик)
+    let cx = (body_r.left + body_r.right) * 0.5;
+    let cy = (body_r.top + body_r.bottom) * 0.5 - 12.0;
+
+    let hero_w = body_r.width().min(560.0);
+    let hero_h = 250.0_f32.min(body_r.height() - 12.0);
+    let hero = RectF::new(cx - hero_w * 0.5, (cy - hero_h * 0.5).max(body_r.top + 6.0), cx + hero_w * 0.5, (cy + hero_h * 0.5).min(body_r.bottom - 6.0));
+    let (ht, hb) = ui.tint_card_grad(rgb(18, 19, 26), rgb(12, 13, 18));
+    d2d.draw_card(hero, 16.0, ht, hb, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.04));
+
+    // Значок лупы в светящемся круге
+    let icon_cy = hero.top + 44.0;
+    d2d.fill_radial_glow(cx, icon_cy, 44.0, 44.0, rgba(255, 255, 255, 0.08));
+    d2d.fill_circle(cx, icon_cy, 22.0, rgba(255, 255, 255, 0.06));
+    d2d.draw_circle(cx, icon_cy, 22.0, rgba(255, 255, 255, 0.14), 1.0);
+    draw_search_icon(d2d, cx, icon_cy, COLOR_TEXT);
+
+    d2d.draw_text(
+        if is_en { "Find & preview any track" } else { "Найди и послушай любой трек" },
+        RectF::new(hero.left + 20.0, icon_cy + 30.0, hero.right - 20.0, icon_cy + 58.0),
+        FontKind::Heading,
+        COLOR_TEXT,
+        HAlign::Center,
+    );
+    d2d.draw_text(
+        if is_en {
+            "Instant preview before download, cover art & ID3 tags, plus synced LRC lyrics"
+        } else {
+            "Слушай превью перед скачиванием, сохраняй с обложкой и тегами, прикрепляй LRC субтитры"
+        },
+        RectF::new(hero.left + 24.0, icon_cy + 58.0, hero.right - 24.0, icon_cy + 94.0),
+        FontKind::SmallWrap,
+        COLOR_MUTED,
+        HAlign::Center,
+    );
+
+    // Кликабельные чипы для быстрого старта
+    let chips = [
+        "Pixies - Where Is My Mind",
+        "Radiohead - Creep",
+        "Crystal Castles - Kerosene",
+        "Кино - Группа крови",
+    ];
+    let chip_y = icon_cy + 106.0;
+    if chip_y + 30.0 <= hero.bottom - 14.0 {
+        let chip_h = 28.0;
+        let gap = 8.0;
+        let mut widths = [0.0f32; 4];
+        let mut row1_w = 0.0f32;
+        let mut row1_cnt = 0usize;
+        for (i, q) in chips.iter().enumerate() {
+            let w = (d2d.measure_text_width(q, FontKind::Badge) + 22.0).clamp(110.0, 220.0);
+            widths[i] = w;
+            let next_w = if row1_cnt == 0 { w } else { row1_w + gap + w };
+            if next_w <= hero.width() - 36.0 && row1_cnt < 2 {
+                row1_w = next_w;
+                row1_cnt += 1;
+            }
+        }
+        let mut x1 = cx - row1_w * 0.5;
+        for i in 0..row1_cnt {
+            let r = RectF::new(x1, chip_y, x1 + widths[i], chip_y + chip_h);
+            let hq = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9050 + i as u64, r.contains(mx, my));
+            d2d.fill_round_rect(r, 8.0, rgba(255, 255, 255, 0.05 + 0.07 * hq));
+            d2d.draw_round_rect(r, 8.0, rgba(255, 255, 255, 0.10 + 0.16 * hq), 1.0);
+            d2d.draw_text(chips[i], r, FontKind::Badge, lerp_color(COLOR_MUTED, COLOR_TEXT, hq), HAlign::Center);
+            ui.hit_zones.push((9050 + i as u64, r, HitAction::OnlineQuickQuery(chips[i].to_string())));
+            x1 += widths[i] + gap;
+        }
+        if chip_y + chip_h * 2.0 + 8.0 <= hero.bottom - 12.0 && row1_cnt < chips.len() {
+            let rem = chips.len() - row1_cnt;
+            let row2_w: f32 = (row1_cnt..chips.len()).map(|i| widths[i]).sum::<f32>() + gap * (rem.saturating_sub(1) as f32);
+            let mut x2 = cx - row2_w * 0.5;
+            let y2 = chip_y + chip_h + 8.0;
+            for i in row1_cnt..chips.len() {
+                let r = RectF::new(x2, y2, x2 + widths[i], y2 + chip_h);
+                let hq = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9050 + i as u64, r.contains(mx, my));
+                d2d.fill_round_rect(r, 8.0, rgba(255, 255, 255, 0.05 + 0.07 * hq));
+                d2d.draw_round_rect(r, 8.0, rgba(255, 255, 255, 0.10 + 0.16 * hq), 1.0);
+                d2d.draw_text(chips[i], r, FontKind::Badge, lerp_color(COLOR_MUTED, COLOR_TEXT, hq), HAlign::Center);
+                ui.hit_zones.push((9050 + i as u64, r, HitAction::OnlineQuickQuery(chips[i].to_string())));
+                x2 += widths[i] + gap;
+            }
+        }
+    }
+}
+
+fn paint_online_lyrics_view(
+    d2d: &D2DContext,
+    ui: &mut UiState,
+    body_r: RectF,
+    mx: f32,
+    my: f32,
+    is_en: bool,
+    has_ever_searched: bool,
+) {
+    let status_h = if ui.online_lrc_status.is_some() { 26.0 } else { 0.0 };
+    if let Some(ref st_msg) = ui.online_lrc_status {
+        let st_r = RectF::new(body_r.left, body_r.top, body_r.right, body_r.top + 22.0);
+        d2d.fill_round_rect(st_r, 6.0, rgba(74, 212, 140, 0.12));
+        d2d.draw_text(st_msg, RectF::new(st_r.left + 10.0, st_r.top, st_r.right - 10.0, st_r.bottom), FontKind::Badge, rgba(164, 244, 198, 0.96), HAlign::Left);
+    }
+
+    let list_r = RectF::new(body_r.left, body_r.top + status_h, body_r.right, body_r.bottom);
+    let lrc_cnt = ui.online_lyrics.len();
+    if lrc_cnt == 0 {
+        ui.online_list_max_scroll = 0.0;
+        ui.online_list_scroll = 0.0;
+        ui.online_list_scroll_target = 0.0;
+        let msg = if ui.online_lyrics_loading {
+            if is_en { "Searching synced lyrics…" } else { "Ищем синхронизированные субтитры…" }
+        } else if let Some(ref err) = ui.online_lyrics_err {
+            err.as_str()
+        } else if !has_ever_searched || ui.online_query.trim().is_empty() {
+            if is_en { "Enter a song above to search LRC lyrics" } else { "Введите песню выше, чтобы найти варианты LRC субтитров" }
+        } else if is_en {
+            "No lyrics found for this query"
+        } else {
+            "Субтитры по этому запросу не найдены"
+        };
+        d2d.draw_text(msg, list_r, FontKind::SmallWrap, COLOR_FAINT, HAlign::Center);
+        return;
+    }
+
+    let card_h = 112.0;
     let card_gap = 8.0;
+    let total_h = (lrc_cnt as f32 * (card_h + card_gap) - card_gap).max(0.0);
+    let max_s = (total_h - list_r.height()).max(0.0);
+    ui.online_list_max_scroll = max_s;
+    ui.online_list_scroll_target = ui.online_list_scroll_target.clamp(0.0, max_s);
+    ui.online_list_scroll = ui.online_list_scroll.clamp(0.0, max_s);
+
+    let sb_reserve = if max_s > 1.0 { 10.0 } else { 0.0 };
+    let cur_track_avail = ui.current_idx.is_some();
+    let lrc_snap = ui.online_lyrics.clone();
+
+    d2d.push_clip(list_r);
+    for (idx, cand) in lrc_snap.iter().enumerate() {
+        let cy = list_r.top + idx as f32 * (card_h + card_gap) - ui.online_list_scroll;
+        if cy + card_h < list_r.top - 4.0 || cy > list_r.bottom + 4.0 {
+            continue;
+        }
+        let card = RectF::new(list_r.left, cy, list_r.right - sb_reserve, cy + card_h);
+        let hovered = list_r.contains(mx, my) && card.contains(mx, my);
+        let id_base = 96000 + (idx as u64) * 10;
+        let hw = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base, hovered);
+        let is_sel = ui.selected_online_lrc == Some(idx);
+
+        let (ct, cb) = ui.tint_card_grad(
+            lerp_color(rgb(20, 21, 28), rgb(26, 27, 36), hw),
+            lerp_color(rgb(14, 15, 20), rgb(18, 19, 25), hw),
+        );
+        let border_col = if is_sel {
+            rgba(110, 232, 168, 0.52)
+        } else {
+            lerp_color(rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.18), hw)
+        };
+        d2d.draw_card(card, 12.0, ct, cb, border_col, rgba(255, 255, 255, 0.04));
+
+        // Правая колонка кнопок
+        let act_w = 136.0;
+        let act_l = card.right - 12.0 - act_w;
+        let b_sel = RectF::new(act_l, card.top + 14.0, card.right - 12.0, card.top + 46.0);
+        let b_cur = RectF::new(act_l, card.top + 54.0, card.right - 12.0, card.top + 86.0);
+
+        let hs = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base + 1, b_sel.contains(mx, my));
+        d2d.draw_button(
+            b_sel,
+            8.0,
+            hs,
+            if is_sel { ButtonStyle::Accent } else { ButtonStyle::Default },
+            if is_sel {
+                if is_en { "✓ For download" } else { "✓ К скачке" }
+            } else if is_en {
+                "Attach to DL"
+            } else {
+                "К скачке"
+            },
+            FontKind::Badge,
+        );
+        if let Some(clip_s) = b_sel.intersect(list_r) {
+            ui.hit_zones.push((id_base + 1, clip_s, HitAction::OnlineSelectLrc(idx)));
+        }
+
+        if cur_track_avail {
+            let hc = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base + 2, b_cur.contains(mx, my));
+            d2d.draw_button(
+                b_cur,
+                8.0,
+                hc,
+                ButtonStyle::SoftActive,
+                if is_en { "Apply to playing" } else { "К текущей" },
+                FontKind::Badge,
+            );
+            if let Some(clip_c) = b_cur.intersect(list_r) {
+                ui.hit_zones.push((id_base + 2, clip_c, HitAction::OnlineAttachLrcCurrent(idx)));
+            }
+        }
+
+        // Левая часть: Бейдж + Название + Артист + Превью текста
+        let info_r = act_l - 14.0;
+        let badge_txt = if cand.synced { "SYNCED LRC" } else { "PLAIN TXT" };
+        let bw = if cand.synced { 78.0 } else { 68.0 };
+        let badge_r = RectF::new(card.left + 12.0, card.top + 12.0, card.left + 12.0 + bw, card.top + 30.0);
+        d2d.fill_round_rect(
+            badge_r,
+            6.0,
+            if cand.synced { rgba(74, 212, 140, 0.16) } else { rgba(255, 255, 255, 0.08) },
+        );
+        d2d.draw_text(
+            badge_txt,
+            badge_r,
+            FontKind::Badge,
+            if cand.synced { rgba(154, 240, 194, 0.96) } else { COLOR_MUTED },
+            HAlign::Center,
+        );
+
+        let dur_s = if cand.duration_secs > 1.0 {
+            metadata::format_time(cand.duration_secs)
+        } else {
+            "--:--".to_string()
+        };
+        let hdr_line = format!("{} — {}  •  {}", cand.artist_name, cand.track_name, dur_s);
+        d2d.draw_text(
+            &hdr_line,
+            RectF::new(badge_r.right + 10.0, card.top + 10.0, info_r, card.top + 32.0),
+            FontKind::SemiBold,
+            COLOR_TEXT,
+            HAlign::Left,
+        );
+
+        let prev_box = RectF::new(card.left + 12.0, card.top + 38.0, info_r, card.bottom - 12.0);
+        d2d.fill_round_rect(prev_box, 8.0, rgba(0, 0, 0, 0.22));
+        d2d.draw_text(
+            &cand.preview,
+            RectF::new(prev_box.left + 10.0, prev_box.top + 5.0, prev_box.right - 10.0, prev_box.bottom - 5.0),
+            FontKind::SmallWrap,
+            rgba(215, 218, 232, 0.84),
+            HAlign::Left,
+        );
+    }
+    d2d.pop_clip();
+
+    if max_s > 1.0 {
+        let track_h = list_r.height();
+        let content_h = track_h + max_s;
+        let thumb_h = ((track_h / content_h) * track_h).clamp(28.0, track_h);
+        let frac = (ui.online_list_scroll / max_s).clamp(0.0, 1.0);
+        let thumb_y = list_r.top + frac * (track_h - thumb_h);
+        let sb_r = RectF::new(list_r.right - 5.0, thumb_y, list_r.right - 1.0, thumb_y + thumb_h);
+        d2d.fill_round_rect(sb_r, 2.0, rgba(255, 255, 255, 0.22));
+    }
+}
+
+fn paint_online_preview_dock(
+    d2d: &D2DContext,
+    ui: &mut UiState,
+    dock: RectF,
+    track: Option<&online::OnlineTrack>,
+    mx: f32,
+    my: f32,
+    is_en: bool,
+) {
+    let (dt, db) = ui.tint_card_grad(rgb(24, 25, 34), rgb(14, 15, 21));
+    d2d.draw_card(dock, 14.0, dt, db, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.08));
 
     let preview_playing = ui.preview_audio.shared.is_playing.load(Ordering::Relaxed);
     let preview_pos = ui.preview_audio.shared.position_secs();
     let preview_dur = ui.preview_audio.shared.duration_secs();
-    let has_selected_lrc = ui.selected_online_lrc.is_some();
 
-    for c in 0..3 {
-        let col_l = lr.left + c as f32 * (col_w + gap);
-        let col_r = RectF::new(col_l, cols_top, col_l + col_w, lr.bottom);
-        ui.online_col_rects[c] = col_r;
+    // Кнопка закрытия дока × справа
+    let btn_close = RectF::new(dock.right - 34.0, dock.top + 23.0, dock.right - 8.0, dock.top + 49.0);
+    let h_cl = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9070, btn_close.contains(mx, my));
+    if h_cl > 0.02 {
+        d2d.fill_round_rect(btn_close, 7.0, rgba(255, 255, 255, 0.10 * h_cl));
+    }
+    d2d.draw_icon_close(
+        (btn_close.left + btn_close.right) * 0.5,
+        (btn_close.top + btn_close.bottom) * 0.5,
+        4.8,
+        lerp_color(COLOR_MUTED, COLOR_TEXT, h_cl),
+    );
+    ui.hit_zones.push((9070, btn_close, HitAction::OnlineStopPreview));
 
-        d2d.draw_card_solid(
-            col_r,
-            11.0,
-            ui.tint_surface(rgba(16, 16, 21, 0.72)),
-            rgba(255, 255, 255, 0.08),
-            rgba(255, 255, 255, 0.04),
-        );
-
-        let hdr_r = RectF::new(col_r.left + 8.0, col_r.top + 2.0, col_r.right - 8.0, col_r.top + hdr_h);
-        let src = online::OnlineSource::ALL[c];
-        d2d.draw_text(src.title(), hdr_r, FontKind::Badge, COLOR_TEXT, HAlign::Left);
-
-        let status = if ui.online_loading[c] {
-            if is_en { "Searching…".to_string() } else { "Поиск…".to_string() }
-        } else if let Some(ref err) = ui.online_errors[c] {
-            let _ = err;
-            if is_en { "Error".to_string() } else { "Ошибка".to_string() }
-        } else {
-            format!("{}", ui.online_results[c].len())
-        };
-        d2d.draw_text(&status, hdr_r, FontKind::Mono, COLOR_MUTED, HAlign::Right);
-        d2d.draw_line(
-            (col_r.left + 8.0, col_r.top + hdr_h),
-            (col_r.right - 8.0, col_r.top + hdr_h),
-            COLOR_BORDER,
-            1.0,
-        );
-
-        let body_r = RectF::new(col_r.left + 6.0, col_r.top + hdr_h + 6.0, col_r.right - 6.0, col_r.bottom - 6.0);
-        let count = ui.online_results[c].len();
-        let total_h = (count as f32 * (card_h + card_gap) - card_gap).max(0.0);
-        let max_s = (total_h - body_r.height()).max(0.0);
-        ui.online_col_max_scroll[c] = max_s;
-        ui.online_col_scroll[c] = ui.online_col_scroll[c].clamp(0.0, max_s);
-
-        d2d.push_clip(body_r);
-        if count == 0 {
-            let msg = if ui.online_loading[c] {
-                if is_en { "Searching tracks…" } else { "Ищем треки…" }
-            } else if let Some(ref err) = ui.online_errors[c] {
-                err.as_str()
-            } else if ui.online_query.trim().is_empty() {
-                if is_en { "Enter a query above" } else { "Введите запрос выше" }
-            } else if is_en {
-                "Nothing found"
-            } else {
-                "Ничего не найдено"
-            };
-            d2d.draw_text(msg, body_r, FontKind::SmallWrap, COLOR_FAINT, HAlign::Center);
-            d2d.pop_clip();
-            continue;
-        }
-
-        let tracks_snap = ui.online_results[c].clone();
-        for (idx, tr) in tracks_snap.iter().enumerate() {
-            let cy = body_r.top + idx as f32 * (card_h + card_gap) - ui.online_col_scroll[c];
-            if cy + card_h < body_r.top || cy > body_r.bottom {
-                continue;
-            }
-            let base_card = RectF::new(body_r.left + 2.0, cy, body_r.right - 2.0, cy + card_h);
-            let hovered = body_r.contains(mx, my) && base_card.contains(mx, my);
-            let id_base = 91000 + (c as u64) * 1000 + (idx as u64) * 10;
-            let hw = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base, hovered);
-            let card = RectF::new(
-                base_card.left,
-                base_card.top - hw * 3.0,
-                base_card.right,
-                base_card.bottom - hw * 3.0,
-            );
-
-            let is_this_cur = ui.online_playing_uid.as_deref() == Some(tr.uid.as_str());
-            let border_col = if is_this_cur {
-                rgba(255, 255, 255, 0.36)
-            } else {
-                lerp_color(rgba(255, 255, 255, 0.08), COLOR_BORDER_LIGHT, hw)
-            };
-            let (ct, cb) = ui.tint_card_grad(
-                lerp_color(rgb(24, 24, 31), rgb(30, 30, 39), hw),
-                lerp_color(rgb(14, 14, 19), rgb(18, 18, 24), hw),
-            );
-            d2d.draw_card(
-                card,
-                10.0,
-                ct,
-                cb,
-                border_col,
-                rgba(255, 255, 255, 0.05),
-            );
-
-            // Аватарка по центру сверху
-            let av_sz = 64.0;
-            let card_cx = (card.left + card.right) * 0.5;
-            let av_r = RectF::new(card_cx - av_sz * 0.5, card.top + 8.0, card_cx + av_sz * 0.5, card.top + 8.0 + av_sz);
-            if let Some(Some(bmp)) = ui.online_covers.get(&tr.uid) {
-                d2d.draw_bitmap_rounded(bmp, av_r, 10.0, 1.0);
-            } else {
-                d2d.fill_round_grad(av_r, 10.0, rgb(32, 32, 44), rgb(18, 18, 25));
-                d2d.fill_circle(card_cx, (av_r.top + av_r.bottom) * 0.5, 11.0, rgba(255, 255, 255, 0.25));
-            }
-            d2d.draw_round_rect(av_r, 10.0, rgba(255, 255, 255, 0.14), 1.0);
-
-            // Полное название под аватаркой
-            let title_r = RectF::new(card.left + 8.0, av_r.bottom + 5.0, card.right - 8.0, av_r.bottom + 56.0);
-            d2d.draw_text(&tr.full_title, title_r, FontKind::SmallWrap, COLOR_TEXT, HAlign::Center);
-
-            // Простой плеер для каждой песни: Play/Pause, время, громкость, перемотка
-            let ply_y = title_r.bottom + 4.0;
-            let btn_p = RectF::new(card.left + 8.0, ply_y, card.left + 34.0, ply_y + 24.0);
-            let h_p = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base + 1, btn_p.contains(mx, my));
-            d2d.draw_button(
-                btn_p,
-                7.0,
-                h_p,
-                if is_this_cur { ButtonStyle::Accent } else { ButtonStyle::Default },
-                if tr.preview_loading { "…" } else { "" },
-                FontKind::Badge,
-            );
-            if !tr.preview_loading {
-                let pcx = (btn_p.left + btn_p.right) * 0.5;
-                let pcy = (btn_p.top + btn_p.bottom) * 0.5;
-                let pfg = if is_this_cur { rgb(9, 9, 12) } else { COLOR_TEXT };
-                if is_this_cur && preview_playing {
-                    d2d.draw_icon_pause(pcx, pcy, 5.2, pfg);
-                } else {
-                    d2d.draw_icon_play(pcx, pcy, 5.6, pfg);
-                }
-            }
-            if let Some(clip_p) = btn_p.intersect(body_r) {
-                ui.hit_zones.push((id_base + 1, clip_p, HitAction::OnlineTogglePlay(tr.uid.clone())));
-            }
-
-            let cur_s = if is_this_cur { preview_pos } else { 0.0 };
-            let dur_s = if is_this_cur && preview_dur > 0.5 {
-                preview_dur
-            } else {
-                tr.duration_secs
-            };
-            let tm_str = if dur_s > 0.5 {
-                format!("{}/{}", metadata::format_time(cur_s), metadata::format_time(dur_s))
-            } else {
-                "--:--".to_string()
-            };
+    let Some(tr) = track else {
+        // Только баннер ошибки превью
+        if let Some(ref err) = ui.online_preview_error {
             d2d.draw_text(
-                &tm_str,
-                RectF::new(btn_p.right + 4.0, ply_y, btn_p.right + 62.0, ply_y + 24.0),
-                FontKind::Mono,
-                COLOR_MUTED,
+                err,
+                RectF::new(dock.left + 16.0, dock.top + 10.0, btn_close.left - 12.0, dock.bottom - 10.0),
+                FontKind::SmallWrap,
+                rgba(255, 152, 150, 0.96),
                 HAlign::Left,
             );
-
-            // Мини-громкость справа
-            let vol_r = RectF::new((btn_p.right + 64.0).min(card.right - 46.0), ply_y + 9.0, card.right - 10.0, ply_y + 15.0);
-            if vol_r.width() >= 20.0 {
-                d2d.fill_round_rect(vol_r, 3.0, rgba(255, 255, 255, 0.14));
-                let vf = ui.online_preview_vol.clamp(0.0, 1.0);
-                let vx = vol_r.left + vol_r.width() * vf;
-                if vf > 0.02 {
-                    d2d.fill_round_rect(RectF::new(vol_r.left, vol_r.top, vx, vol_r.bottom), 3.0, COLOR_TEXT);
-                }
-                d2d.fill_circle(vx, (vol_r.top + vol_r.bottom) * 0.5, 4.5, COLOR_TEXT);
-                if let Some(clip_v) = vol_r.intersect(body_r) {
-                    ui.online_vol_bars.push((tr.uid.clone(), clip_v));
-                }
-            }
-
-            // Полоска перемотки
-            let seek_y = ply_y + 32.0;
-            let seek_r = RectF::new(card.left + 10.0, seek_y, card.right - 10.0, seek_y + 6.0);
-            d2d.fill_round_rect(seek_r, 3.0, rgba(255, 255, 255, 0.12));
-            let s_frac = if is_this_cur && dur_s > 0.5 {
-                (cur_s / dur_s).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let sx = seek_r.left + seek_r.width() * s_frac;
-            if s_frac > 0.005 {
-                d2d.fill_round_rect(RectF::new(seek_r.left, seek_r.top, sx, seek_r.bottom), 3.0, COLOR_TEXT);
-            }
-            d2d.fill_circle(sx, (seek_r.top + seek_r.bottom) * 0.5, if is_this_cur { 4.8 } else { 3.5 }, COLOR_TEXT);
-            if let Some(clip_s) = seek_r.intersect(body_r) {
-                ui.online_seek_bars.push((tr.uid.clone(), clip_s));
-            }
-
-            // Кнопка Скачать
-            let btn_dl = RectF::new(card.left + 8.0, card.bottom - 34.0, card.right - 8.0, card.bottom - 8.0);
-            let h_dl = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base + 2, btn_dl.contains(mx, my));
-            let (dl_lbl, dl_style) = if tr.downloaded {
-                (if is_en { "✓ In library" } else { "✓ В библиотеке" }, ButtonStyle::SoftActive)
-            } else if tr.downloading {
-                (if is_en { "Downloading…" } else { "Скачиваю…" }, ButtonStyle::Default)
-            } else if tr.error.is_some() {
-                (if is_en { "Error • Retry" } else { "Ошибка • Повторить" }, ButtonStyle::Default)
-            } else if has_selected_lrc {
-                (if is_en { "⬇ Download + LRC" } else { "⬇ Скачать + LRC" }, ButtonStyle::Accent)
-            } else {
-                (if is_en { "⬇ Download + cover" } else { "⬇ Скачать с обложкой" }, ButtonStyle::SoftActive)
-            };
-            d2d.draw_button(btn_dl, 7.0, h_dl, dl_style, dl_lbl, FontKind::Badge);
-            if let Some(clip_d) = btn_dl.intersect(body_r) {
-                ui.hit_zones.push((id_base + 2, clip_d, HitAction::OnlineDownload(tr.uid.clone())));
-            }
         }
-        d2d.pop_clip();
+        return;
+    };
+
+    let is_this_active = ui.online_playing_uid.as_deref() == Some(tr.uid.as_str());
+    let is_this_playing = is_this_active && preview_playing;
+
+    // Обложка 48x48
+    let av_r = RectF::new(dock.left + 12.0, dock.top + 13.0, dock.left + 60.0, dock.top + 61.0);
+    if let Some(Some(bmp)) = ui.online_covers.get(&tr.uid) {
+        d2d.draw_bitmap_rounded(bmp, av_r, 9.0, 1.0);
+    } else {
+        d2d.fill_round_grad(av_r, 9.0, rgb(34, 35, 48), rgb(19, 20, 28));
+        d2d.fill_circle((av_r.left + av_r.right) * 0.5, (av_r.top + av_r.bottom) * 0.5, 8.0, rgba(255, 255, 255, 0.20));
+    }
+    d2d.draw_round_rect(av_r, 9.0, rgba(255, 255, 255, 0.16), 1.0);
+
+    // Круглая кнопка Play/Pause 36x36
+    let play_r = RectF::new(av_r.right + 12.0, dock.top + 19.0, av_r.right + 48.0, dock.top + 55.0);
+    let h_dp = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9071, play_r.contains(mx, my));
+    let pcx = (play_r.left + play_r.right) * 0.5;
+    let pcy = (play_r.top + play_r.bottom) * 0.5;
+    d2d.fill_circle(pcx, pcy, 18.0 + h_dp * 0.8, COLOR_TEXT);
+    if tr.preview_loading {
+        d2d.draw_text("…", play_r, FontKind::SemiBold, rgb(10, 10, 14), HAlign::Center);
+    } else if is_this_playing {
+        d2d.draw_icon_pause(pcx, pcy, 5.8, rgb(10, 10, 14));
+    } else {
+        d2d.draw_icon_play(pcx, pcy, 6.2, rgb(10, 10, 14));
+    }
+    ui.hit_zones.push((9071, play_r, HitAction::OnlineTogglePlay(tr.uid.clone())));
+
+    // Справа: [Громкость] [Скачать] [×]
+    let dl_w = 98.0;
+    let btn_dl = RectF::new(btn_close.left - 8.0 - dl_w, dock.top + 20.0, btn_close.left - 8.0, dock.top + 54.0);
+    let h_dl = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9072, btn_dl.contains(mx, my));
+    if tr.downloaded {
+        d2d.fill_round_rect(btn_dl, 8.0, rgba(74, 212, 140, 0.14));
+        d2d.draw_round_rect(btn_dl, 8.0, rgba(110, 232, 168, 0.34), 1.0);
+        d2d.draw_text(if is_en { "✓ Saved" } else { "✓ Готово" }, btn_dl, FontKind::Badge, rgba(162, 244, 198, 0.96), HAlign::Center);
+    } else {
+        let lbl = if tr.downloading {
+            if is_en { "Saving…" } else { "Качаю…" }
+        } else if is_en {
+            "Download"
+        } else {
+            "Скачать"
+        };
+        d2d.draw_button(btn_dl, 8.0, h_dl, ButtonStyle::SoftActive, lbl, FontKind::Badge);
+        ui.hit_zones.push((9072, btn_dl, HitAction::OnlineDownload(tr.uid.clone())));
     }
 
-    // 4-я колонка: Поиск и сопоставление субтитров (LRC)
-    let col_l = lr.left + 3.0 * (col_w + gap);
-    let col_r = RectF::new(col_l, cols_top, lr.right, lr.bottom);
-    ui.online_col_rects[3] = col_r;
+    // Громкость превью (иконка + полоска 64px)
+    let vol_r = RectF::new(btn_dl.left - 14.0 - 64.0, dock.top + 34.0, btn_dl.left - 14.0, dock.top + 40.0);
+    let mut center_right = btn_dl.left - 14.0;
+    if vol_r.left > play_r.right + 210.0 {
+        d2d.draw_icon_volume(vol_r.left - 14.0, (vol_r.top + vol_r.bottom) * 0.5, 5.2, ui.online_preview_vol, COLOR_MUTED);
+        let vol_hov = RectF::new(vol_r.left - 4.0, vol_r.top - 7.0, vol_r.right + 4.0, vol_r.bottom + 7.0).contains(mx, my)
+            || ui.online_dragging_vol.is_some();
+        d2d.fill_round_rect(vol_r, 3.0, rgba(255, 255, 255, 0.14));
+        let vf = ui.online_preview_vol.clamp(0.0, 1.0);
+        let vx = vol_r.left + vol_r.width() * vf;
+        if vf > 0.01 {
+            d2d.fill_round_rect(RectF::new(vol_r.left, vol_r.top, vx, vol_r.bottom), 3.0, COLOR_TEXT);
+        }
+        d2d.fill_circle(vx, (vol_r.top + vol_r.bottom) * 0.5, if vol_hov { 5.2 } else { 4.2 }, COLOR_TEXT);
+        ui.online_vol_bars.push((tr.uid.clone(), vol_r));
+        center_right = vol_r.left - 28.0;
+    }
 
-    d2d.draw_card_solid(
-        col_r,
-        11.0,
-        ui.tint_surface(rgba(16, 16, 21, 0.72)),
-        rgba(255, 255, 255, 0.08),
-        rgba(255, 255, 255, 0.04),
-    );
-    let hdr_r = RectF::new(col_r.left + 8.0, col_r.top + 2.0, col_r.right - 8.0, col_r.top + hdr_h);
-    d2d.draw_text(if is_en { "Lyrics (LRC)" } else { "Субтитры (LRC)" }, hdr_r, FontKind::Badge, COLOR_TEXT, HAlign::Left);
-    let lrc_stat = if ui.online_lyrics_loading {
-        if is_en { "Searching…".to_string() } else { "Поиск…".to_string() }
-    } else if ui.online_lyrics_err.is_some() {
-        if is_en { "Error".to_string() } else { "Ошибка".to_string() }
-    } else {
-        format!("{}", ui.online_lyrics.len())
-    };
-    d2d.draw_text(&lrc_stat, hdr_r, FontKind::Mono, COLOR_MUTED, HAlign::Right);
-    d2d.draw_line(
-        (col_r.left + 8.0, col_r.top + hdr_h),
-        (col_r.right - 8.0, col_r.top + hdr_h),
-        COLOR_BORDER,
-        1.0,
+    // Центр дока: Название + живой 12-полосный мини-спектр + интерактивный Seekbar
+    let cl = play_r.right + 14.0;
+    let cr = center_right.max(cl + 90.0);
+
+    // Верхняя строка: бейдж ПРЕВЬЮ + название + справа живой спектр или статус
+    let tag_lbl = if is_en { "PREVIEW" } else { "ПРЕВЬЮ" };
+    let tag_r = RectF::new(cl, dock.top + 13.0, cl + 56.0, dock.top + 29.0);
+    d2d.fill_round_rect(tag_r, 5.0, rgba(255, 255, 255, 0.10));
+    d2d.draw_text(tag_lbl, tag_r, FontKind::Badge, COLOR_TEXT, HAlign::Center);
+
+    let spec_w = 56.0;
+    let title_right = if cr - tag_r.right > 130.0 { cr - spec_w - 8.0 } else { cr };
+    d2d.draw_text(
+        &tr.full_title,
+        RectF::new(tag_r.right + 8.0, dock.top + 10.0, title_right, dock.top + 32.0),
+        FontKind::SemiBold,
+        COLOR_TEXT,
+        HAlign::Left,
     );
 
-    let status_banner_h = if ui.online_lrc_status.is_some() { 22.0 } else { 0.0 };
-    if let Some(ref st_msg) = ui.online_lrc_status {
+    if title_right < cr {
+        let sx0 = cr - spec_w;
+        let sy_base = dock.top + 29.0;
+        for b in 0..12 {
+            let v = ui.online_preview_spec[b].clamp(0.0, 1.0);
+            let bh = (2.0 + v * 14.0).min(16.0);
+            let br = RectF::new(sx0 + b as f32 * 4.6, sy_base - bh, sx0 + b as f32 * 4.6 + 2.8, sy_base);
+            let col = if is_this_playing { rgba(255, 255, 255, 0.32 + 0.65 * v) } else { rgba(255, 255, 255, 0.12) };
+            d2d.fill_round_rect(br, 1.4, col);
+        }
+    }
+
+    // Нижняя строка: статус ошибки/загрузки ИЛИ тайминги + интерактивная полоска перемотки
+    if let Some(ref err) = ui.online_preview_error.as_ref().or(tr.error.as_ref()) {
         d2d.draw_text(
-            st_msg,
-            RectF::new(col_r.left + 8.0, col_r.top + hdr_h + 2.0, col_r.right - 8.0, col_r.top + hdr_h + 22.0),
-            FontKind::Badge,
-            rgba(180, 235, 195, 0.95),
+            err,
+            RectF::new(cl, dock.top + 38.0, cr, dock.bottom - 10.0),
+            FontKind::Small,
+            rgba(255, 152, 150, 0.96),
             HAlign::Left,
         );
-    }
-
-    let body_r = RectF::new(
-        col_r.left + 6.0,
-        col_r.top + hdr_h + 6.0 + status_banner_h,
-        col_r.right - 6.0,
-        col_r.bottom - 6.0,
-    );
-    let lrc_card_h = 158.0;
-    let lrc_cnt = ui.online_lyrics.len();
-    let total_lh = (lrc_cnt as f32 * (lrc_card_h + card_gap) - card_gap).max(0.0);
-    let max_ls = (total_lh - body_r.height()).max(0.0);
-    ui.online_col_max_scroll[3] = max_ls;
-    ui.online_col_scroll[3] = ui.online_col_scroll[3].clamp(0.0, max_ls);
-
-    d2d.push_clip(body_r);
-    if lrc_cnt == 0 {
-        let msg = if ui.online_lyrics_loading {
-            if is_en { "Searching lyrics…" } else { "Ищем субтитры…" }
-        } else if let Some(ref err) = ui.online_lyrics_err {
-            err.as_str()
-        } else if ui.online_query.trim().is_empty() {
-            if is_en { "Enter a query to find lyric options" } else { "Введите запрос — найдём варианты субтитров" }
-        } else if is_en {
-            "No lyrics found"
-        } else {
-            "Субтитры не найдены"
-        };
-        d2d.draw_text(msg, body_r, FontKind::SmallWrap, COLOR_FAINT, HAlign::Center);
+    } else if tr.preview_loading {
+        d2d.draw_text(
+            if is_en { "Preparing audio preview…" } else { "Подготавливаем аудио-превью…" },
+            RectF::new(cl, dock.top + 38.0, cr, dock.bottom - 10.0),
+            FontKind::Small,
+            rgba(186, 208, 255, 0.92),
+            HAlign::Left,
+        );
     } else {
-        let cur_track_avail = ui.current_idx.is_some();
-        let lrc_snap = ui.online_lyrics.clone();
-        for (idx, cand) in lrc_snap.iter().enumerate() {
-            let cy = body_r.top + idx as f32 * (lrc_card_h + card_gap) - ui.online_col_scroll[3];
-            if cy + lrc_card_h < body_r.top || cy > body_r.bottom {
-                continue;
-            }
-            let base_card = RectF::new(body_r.left + 2.0, cy, body_r.right - 2.0, cy + lrc_card_h);
-            let hovered = body_r.contains(mx, my) && base_card.contains(mx, my);
-            let id_base = 96000 + (idx as u64) * 10;
-            let hw = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base, hovered);
-            let card = RectF::new(
-                base_card.left,
-                base_card.top - hw * 3.0,
-                base_card.right,
-                base_card.bottom - hw * 3.0,
-            );
-            let is_sel = ui.selected_online_lrc == Some(idx);
-            let border_col = if is_sel {
-                rgba(255, 255, 255, 0.42)
-            } else {
-                lerp_color(rgba(255, 255, 255, 0.08), COLOR_BORDER_LIGHT, hw)
-            };
-            let (ct, cb) = ui.tint_card_grad(
-                lerp_color(rgb(24, 24, 31), rgb(30, 30, 39), hw),
-                lerp_color(rgb(14, 14, 19), rgb(18, 18, 24), hw),
-            );
-            d2d.draw_card(
-                card,
-                10.0,
-                ct,
-                cb,
-                border_col,
-                rgba(255, 255, 255, 0.05),
-            );
+        let cur_s = if is_this_active { preview_pos } else { 0.0 };
+        let dur_s = if is_this_active && preview_dur > 0.5 {
+            preview_dur
+        } else if tr.duration_secs > 0.5 {
+            tr.duration_secs.min(30.0)
+        } else {
+            30.0
+        };
+        let t_cur = metadata::format_time(cur_s);
+        let t_tot = metadata::format_time(dur_s);
 
-            let badge = if cand.synced { "LRC" } else { "TXT" };
-            let badge_r = RectF::new(card.right - 40.0, card.top + 8.0, card.right - 8.0, card.top + 26.0);
-            d2d.fill_round_rect(
-                badge_r,
-                6.0,
-                if cand.synced { rgba(90, 195, 130, 0.22) } else { rgba(255, 255, 255, 0.09) },
-            );
-            d2d.draw_text(badge, badge_r, FontKind::Badge, COLOR_TEXT, HAlign::Center);
+        let tl_r = RectF::new(cl, dock.top + 38.0, cl + 38.0, dock.bottom - 10.0);
+        let tr_r = RectF::new(cr - 38.0, dock.top + 38.0, cr, dock.bottom - 10.0);
+        d2d.draw_text(&t_cur, tl_r, FontKind::Mono, COLOR_MUTED, HAlign::Left);
+        d2d.draw_text(&t_tot, tr_r, FontKind::Mono, COLOR_MUTED, HAlign::Right);
 
-            d2d.draw_text(
-                &cand.track_name,
-                RectF::new(card.left + 8.0, card.top + 7.0, badge_r.left - 4.0, card.top + 26.0),
-                FontKind::SemiBold,
-                COLOR_TEXT,
-                HAlign::Left,
-            );
-            let dur_s = if cand.duration_secs > 1.0 {
-                metadata::format_time(cand.duration_secs)
-            } else {
-                "--:--".to_string()
-            };
-            let sub_txt = format!("{} • {}", cand.artist_name, dur_s);
-            d2d.draw_text(
-                &sub_txt,
-                RectF::new(card.left + 8.0, card.top + 26.0, card.right - 8.0, card.top + 43.0),
-                FontKind::Badge,
-                COLOR_MUTED,
-                HAlign::Left,
-            );
-
-            d2d.draw_text(
-                &cand.preview,
-                RectF::new(card.left + 8.0, card.top + 46.0, card.right - 8.0, card.bottom - 40.0),
-                FontKind::SmallWrap,
-                rgba(210, 210, 222, 0.82),
-                HAlign::Left,
-            );
-
-            let bw = ((card.width() - 22.0) * 0.5).max(52.0);
-            let b_sel = RectF::new(card.left + 8.0, card.bottom - 34.0, card.left + 8.0 + bw, card.bottom - 8.0);
-            let b_cur = RectF::new(b_sel.right + 6.0, card.bottom - 34.0, card.right - 8.0, card.bottom - 8.0);
-            let hs = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base + 1, b_sel.contains(mx, my));
-            d2d.draw_button(
-                b_sel,
-                7.0,
-                hs,
-                if is_sel { ButtonStyle::Accent } else { ButtonStyle::Default },
-                if is_sel {
-                    if is_en { "✓ Selected" } else { "✓ К треку" }
-                } else if is_en {
-                    "Use for DL"
-                } else {
-                    "К скачке"
-                },
-                FontKind::Badge,
-            );
-            if let Some(clip_s) = b_sel.intersect(body_r) {
-                ui.hit_zones.push((id_base + 1, clip_s, HitAction::OnlineSelectLrc(idx)));
-            }
-
-            if cur_track_avail {
-                let hc = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base + 2, b_cur.contains(mx, my));
-                d2d.draw_button(b_cur, 7.0, hc, ButtonStyle::SoftActive, if is_en { "To current" } else { "К текущей" }, FontKind::Badge);
-                if let Some(clip_c) = b_cur.intersect(body_r) {
-                    ui.hit_zones.push((id_base + 2, clip_c, HitAction::OnlineAttachLrcCurrent(idx)));
-                }
-            }
+        let seek_r = RectF::new(tl_r.right + 8.0, dock.top + 48.0, (tr_r.left - 8.0).max(tl_r.right + 28.0), dock.top + 54.0);
+        let seek_hov = RectF::new(seek_r.left - 3.0, seek_r.top - 8.0, seek_r.right + 3.0, seek_r.bottom + 8.0).contains(mx, my)
+            || ui.online_dragging_seek.is_some();
+        d2d.fill_round_rect(seek_r, 3.0, rgba(255, 255, 255, 0.14));
+        let frac = if dur_s > 0.5 { (cur_s / dur_s).clamp(0.0, 1.0) } else { 0.0 };
+        let sx = seek_r.left + seek_r.width() * frac;
+        if frac > 0.004 {
+            d2d.fill_round_rect(RectF::new(seek_r.left, seek_r.top, sx, seek_r.bottom), 3.0, COLOR_TEXT);
         }
+        d2d.fill_circle(sx, (seek_r.top + seek_r.bottom) * 0.5, if seek_hov { 5.4 } else { 4.2 }, COLOR_TEXT);
+        ui.online_seek_bars.push((tr.uid.clone(), seek_r));
     }
-    d2d.pop_clip();
 }
 
 fn paint_online_import_panel(
@@ -14293,27 +15183,30 @@ fn paint_online_import_panel(
     my: f32,
 ) {
     let is_en = ui.state.language.is_en();
-    let btn_fetch = RectF::new(lr.right - 104.0, top, lr.right, top + 34.0);
-    let btn_paste = RectF::new(btn_fetch.left - 92.0, top, btn_fetch.left - 6.0, top + 34.0);
-    let box_r = RectF::new(lr.left, top, btn_paste.left - 8.0, top + 34.0);
+    let bar_h = 44.0;
+    let btn_fetch = RectF::new(lr.right - 110.0, top, lr.right, top + bar_h);
+    let btn_paste = RectF::new(btn_fetch.left - 96.0, top, btn_fetch.left - 8.0, top + bar_h);
+    let box_r = RectF::new(lr.left, top, btn_paste.left - 10.0, top + bar_h);
 
     let h_box = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9092, box_r.contains(mx, my));
+    let (ib_top, ib_bot) = ui.tint_card_grad(rgb(21, 22, 29), rgb(14, 15, 20));
+    d2d.fill_round_grad(box_r, 12.0, ib_top, ib_bot);
     let border = if ui.import_url_focused {
-        COLOR_TEXT
+        rgba(240, 242, 255, 0.62)
     } else {
-        lerp_color(COLOR_BORDER, COLOR_BORDER_LIGHT, h_box)
+        lerp_color(rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.24), h_box)
     };
-    d2d.fill_round_grad(box_r, 9.0, rgb(20, 20, 26), rgb(13, 13, 18));
-    d2d.draw_round_rect(box_r, 9.0, border, 1.0);
-    let text_r = RectF::new(box_r.left + 12.0, box_r.top, box_r.right - 26.0, box_r.bottom);
+    d2d.draw_round_rect(box_r, 12.0, border, if ui.import_url_focused { 1.35 } else { 1.0 });
+
+    let text_r = RectF::new(box_r.left + 14.0, box_r.top, box_r.right - 34.0, box_r.bottom);
     ui.import_text_rect = text_r;
     draw_editable_text(
         d2d,
         &ui.import_url,
         if is_en {
-            "Paste Apple Music / Spotify / YouTube Music / Deezer / Tidal / SoundCloud link…"
+            "Paste Apple Music / Spotify / YouTube / SoundCloud / Deezer / Yandex link…"
         } else {
-            "Вставьте ссылку Apple Music / Spotify / YouTube Music / Deezer / Tidal / SoundCloud…"
+            "Вставьте ссылку Apple Music / Spotify / YouTube / SoundCloud / Deezer / Яндекс…"
         },
         text_r,
         FontKind::Small,
@@ -14325,14 +15218,23 @@ fn paint_online_import_panel(
     );
     ui.hit_zones.push((9092, box_r, HitAction::ImportUrlBox));
     if !ui.import_url.is_empty() {
-        let clr_r = RectF::new(box_r.right - 24.0, box_r.top + 4.0, box_r.right - 4.0, box_r.bottom - 4.0);
-        d2d.draw_icon_close((clr_r.left + clr_r.right) * 0.5, (clr_r.top + clr_r.bottom) * 0.5, 5.2, COLOR_MUTED);
+        let clr_r = RectF::new(box_r.right - 32.0, box_r.top + 6.0, box_r.right - 6.0, box_r.bottom - 6.0);
+        let h_clr = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9095, clr_r.contains(mx, my));
+        if h_clr > 0.02 {
+            d2d.fill_round_rect(clr_r, 7.0, rgba(255, 255, 255, 0.08 * h_clr));
+        }
+        d2d.draw_icon_close(
+            (clr_r.left + clr_r.right) * 0.5,
+            (clr_r.top + clr_r.bottom) * 0.5,
+            5.0,
+            lerp_color(COLOR_MUTED, COLOR_TEXT, h_clr),
+        );
         ui.hit_zones.push((9095, clr_r, HitAction::ImportClearUrl));
     }
 
     let hp = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9093, btn_paste.contains(mx, my));
     let hf = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9094, btn_fetch.contains(mx, my));
-    d2d.draw_button(btn_paste, 9.0, hp, ButtonStyle::Default, if is_en { "Paste" } else { "Вставить" }, FontKind::Badge);
+    d2d.draw_button(btn_paste, 12.0, hp, ButtonStyle::Default, if is_en { "Paste" } else { "Вставить" }, FontKind::Badge);
     let fetch_lbl = if ui.import_loading {
         if is_en { "Loading…" } else { "Загрузка…" }
     } else if is_en {
@@ -14340,26 +15242,19 @@ fn paint_online_import_panel(
     } else {
         "Загрузить"
     };
-    d2d.draw_button(
-        btn_fetch,
-        9.0,
-        hf,
-        ButtonStyle::Accent,
-        fetch_lbl,
-        FontKind::SemiBold,
-    );
+    d2d.draw_button(btn_fetch, 12.0, hf, ButtonStyle::Accent, fetch_lbl, FontKind::SemiBold);
     ui.hit_zones.push((9093, btn_paste, HitAction::ImportPasteUrl));
     ui.hit_zones.push((9094, btn_fetch, HitAction::ImportFetchList));
 
-    let hdr_top = top + 42.0;
-    let hdr_r = RectF::new(lr.left, hdr_top, lr.right, hdr_top + 34.0);
-    let body_r = RectF::new(lr.left, hdr_top + 40.0, lr.right, lr.bottom);
+    let hdr_top = top + bar_h + 14.0;
+    let body_r = RectF::new(lr.left, hdr_top + 48.0, lr.right, lr.bottom);
     ui.import_list_rect = body_r;
 
     if ui.import_loading {
+        let full_body = RectF::new(lr.left, hdr_top, lr.right, lr.bottom);
         d2d.draw_text(
-            if is_en { "Loading track list…" } else { "Загружаем список треков…" },
-            body_r,
+            if is_en { "Loading playlist tracks…" } else { "Загружаем список треков…" },
+            full_body,
             FontKind::Regular,
             COLOR_MUTED,
             HAlign::Center,
@@ -14368,28 +15263,72 @@ fn paint_online_import_panel(
     }
 
     if let Some(ref err) = ui.import_error {
+        let card = RectF::new(lr.left + 16.0, hdr_top + 24.0, lr.right - 16.0, hdr_top + 124.0);
+        d2d.draw_card_solid(card, 14.0, rgba(34, 18, 22, 0.72), rgba(255, 115, 115, 0.28), rgba(255, 255, 255, 0.03));
         d2d.draw_text(
             err,
-            body_r,
+            RectF::new(card.left + 16.0, card.top + 16.0, card.right - 16.0, card.bottom - 16.0),
             FontKind::SmallWrap,
-            rgba(255, 145, 140, 0.95),
+            rgba(255, 155, 155, 0.96),
             HAlign::Center,
         );
         return;
     }
 
     let Some(pl) = ui.import_playlist.clone() else {
+        let area = RectF::new(lr.left, hdr_top, lr.right, lr.bottom);
+        let cx = (area.left + area.right) * 0.5;
+        let cy = (area.top + area.bottom) * 0.5 - 8.0;
+        let hw = area.width().min(580.0);
+        let hh = 210.0_f32.min(area.height() - 12.0);
+        let hero = RectF::new(cx - hw * 0.5, (cy - hh * 0.5).max(area.top + 4.0), cx + hw * 0.5, (cy + hh * 0.5).min(area.bottom - 4.0));
+        let (ht, hb) = ui.tint_card_grad(rgb(18, 19, 26), rgb(12, 13, 18));
+        d2d.draw_card(hero, 16.0, ht, hb, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.04));
+
         d2d.draw_text(
-            if is_en {
-                "Supported public playlists, albums & tracks:\n• Apple Music (music.apple.com/...)\n• Spotify (open.spotify.com/...)\n• YouTube Music & YouTube (music.youtube.com, youtube.com)\n• Deezer (deezer.com), Tidal (tidal.com), Bandcamp, Amazon Music\n• SoundCloud (soundcloud.com), Yandex Music (music.yandex.ru)\n\nClick \"Paste\" (or Ctrl+V) and \"Load\"."
-            } else {
-                "Поддерживаются публичные плейлисты, альбомы и треки:\n• Apple Music / iPhone (music.apple.com/...)\n• Spotify (open.spotify.com/...)\n• YouTube Music и YouTube (music.youtube.com, youtube.com)\n• Deezer (deezer.com), Tidal (tidal.com), Bandcamp, Amazon Music\n• SoundCloud (soundcloud.com), Яндекс Музыка (music.yandex.ru)\n\nНажмите «Вставить» (или Ctrl+V) и «Загрузить»."
-            },
-            body_r,
-            FontKind::SmallWrap,
-            COLOR_FAINT,
+            if is_en { "Import playlists & albums" } else { "Импорт плейлистов и альбомов" },
+            RectF::new(hero.left + 20.0, hero.top + 22.0, hero.right - 20.0, hero.top + 50.0),
+            FontKind::Heading,
+            COLOR_TEXT,
             HAlign::Center,
         );
+        d2d.draw_text(
+            if is_en {
+                "Paste any public playlist, album, or track URL and click Load"
+            } else {
+                "Вставьте ссылку на публичный плейлист, альбом или трек и нажмите «Загрузить»"
+            },
+            RectF::new(hero.left + 24.0, hero.top + 52.0, hero.right - 24.0, hero.top + 82.0),
+            FontKind::SmallWrap,
+            COLOR_MUTED,
+            HAlign::Center,
+        );
+
+        let plats_row1 = ["Apple Music", "Spotify", "YouTube Music", "SoundCloud", "Deezer"];
+        let plats_row2 = [
+            "Tidal",
+            "Bandcamp",
+            if is_en { "Yandex Music" } else { "Яндекс Музыка" },
+        ];
+        for (row_i, group) in [plats_row1.as_slice(), plats_row2.as_slice()].iter().enumerate() {
+            let py = hero.top + 96.0 + row_i as f32 * 34.0;
+            if py + 24.0 > hero.bottom - 14.0 {
+                break;
+            }
+            let pws: Vec<f32> = group
+                .iter()
+                .map(|n| (d2d.measure_text_width(n, FontKind::Badge) + 22.0).max(66.0))
+                .collect();
+            let total_w: f32 = pws.iter().sum::<f32>() + 8.0 * (group.len().saturating_sub(1) as f32);
+            let mut px = cx - total_w * 0.5;
+            for (name, pw) in group.iter().zip(pws.iter()) {
+                let pr = RectF::new(px, py, px + *pw, py + 25.0);
+                d2d.fill_round_rect(pr, 7.5, rgba(255, 255, 255, 0.05));
+                d2d.draw_round_rect(pr, 7.5, rgba(255, 255, 255, 0.09), 1.0);
+                d2d.draw_text(name, pr, FontKind::Badge, COLOR_MUTED, HAlign::Center);
+                px += *pw + 8.0;
+            }
+        }
         return;
     };
 
@@ -14404,33 +15343,38 @@ fn paint_online_import_panel(
         })
         .count();
     let total_cnt = pl.tracks.len();
+
+    // Шапка плейлиста с прогресс-баром
+    let hdr_r = RectF::new(lr.left, hdr_top, lr.right, hdr_top + 40.0);
+    let (ht, hb) = ui.tint_card_grad(rgb(20, 21, 28), rgb(14, 15, 20));
+    d2d.draw_card(hdr_r, 11.0, ht, hb, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.04));
+
+    let btn_batch = RectF::new(hdr_r.right - 134.0, hdr_r.top + 6.0, hdr_r.right - 8.0, hdr_r.bottom - 6.0);
     let summary = if is_en {
-        format!(
-            "[{}]  {}  •  {} tracks  (done: {} / {})",
-            pl.platform.label(),
-            pl.name,
-            total_cnt,
-            done_cnt,
-            total_cnt
-        )
+        format!("{}  •  {}  ({} / {})", pl.platform.label(), pl.name, done_cnt, total_cnt)
     } else {
-        format!(
-            "[{}]  {}  •  {} треков  (готово: {} / {})",
-            pl.platform.label(),
-            pl.name,
-            total_cnt,
-            done_cnt,
-            total_cnt
-        )
+        format!("{}  •  {}  ({} / {})", pl.platform.label(), pl.name, done_cnt, total_cnt)
     };
-    let btn_batch = RectF::new(hdr_r.right - 138.0, hdr_r.top + 2.0, hdr_r.right, hdr_r.bottom - 2.0);
     d2d.draw_text(
         &summary,
-        RectF::new(hdr_r.left, hdr_r.top, btn_batch.left - 10.0, hdr_r.bottom),
+        RectF::new(hdr_r.left + 12.0, hdr_r.top + 4.0, btn_batch.left - 12.0, hdr_r.bottom - 8.0),
         FontKind::SemiBold,
         COLOR_TEXT,
         HAlign::Left,
     );
+    if total_cnt > 0 {
+        let p_bar = RectF::new(hdr_r.left + 12.0, hdr_r.bottom - 6.0, btn_batch.left - 12.0, hdr_r.bottom - 3.0);
+        d2d.fill_round_rect(p_bar, 1.5, rgba(255, 255, 255, 0.09));
+        let frac = (done_cnt as f32 / total_cnt as f32).clamp(0.0, 1.0);
+        if frac > 0.005 {
+            d2d.fill_round_rect(
+                RectF::new(p_bar.left, p_bar.top, p_bar.left + p_bar.width() * frac, p_bar.bottom),
+                1.5,
+                rgba(110, 232, 168, 0.90),
+            );
+        }
+    }
+
     if ui.import_downloading {
         let hs = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 9097, btn_batch.contains(mx, my));
         d2d.draw_button(btn_batch, 8.0, hs, ButtonStyle::Default, if is_en { "Stop" } else { "Остановить" }, FontKind::Badge);
@@ -14441,19 +15385,21 @@ fn paint_online_import_panel(
         ui.hit_zones.push((9096, btn_batch, HitAction::ImportDownloadAll));
     } else {
         d2d.draw_text(
-            if is_en { "✓ All in library" } else { "✓ Всё в библиотеке" },
+            if is_en { "✓ All saved" } else { "✓ Всё в папке" },
             btn_batch,
             FontKind::Badge,
-            rgba(160, 235, 185, 0.95),
+            rgba(160, 238, 192, 0.95),
             HAlign::Right,
         );
     }
 
-    let row_h = 44.0;
+    let row_h = 50.0;
     let row_gap = 6.0;
     let total_h = (total_cnt as f32 * (row_h + row_gap) - row_gap).max(0.0);
     ui.import_max_scroll = (total_h - body_r.height()).max(0.0);
     ui.import_scroll = ui.import_scroll.clamp(0.0, ui.import_max_scroll);
+
+    let sb_reserve = if ui.import_max_scroll > 1.0 { 10.0 } else { 0.0 };
 
     d2d.push_clip(body_r);
     for (pos, tr) in pl.tracks.iter().enumerate() {
@@ -14461,30 +15407,34 @@ fn paint_online_import_panel(
         if ry + row_h < body_r.top || ry > body_r.bottom {
             continue;
         }
-        let row = RectF::new(body_r.left, ry, body_r.right, ry + row_h);
+        let row = RectF::new(body_r.left, ry, body_r.right - sb_reserve, ry + row_h);
         let hov = body_r.contains(mx, my) && row.contains(mx, my);
         let id_base = 98000 + (tr.idx as u64) * 2;
         let hw = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, id_base, hov);
+        let (rt, rb) = ui.tint_card_grad(
+            lerp_color(rgb(19, 20, 26), rgb(25, 26, 34), hw),
+            lerp_color(rgb(13, 14, 19), rgb(17, 18, 24), hw),
+        );
         d2d.draw_card(
             row,
-            10.0,
-            lerp_color(rgb(22, 22, 29), rgb(28, 28, 37), hw),
-            lerp_color(rgb(14, 14, 19), rgb(18, 18, 24), hw),
-            lerp_color(rgba(255, 255, 255, 0.08), COLOR_BORDER_LIGHT, hw),
+            11.0,
+            rt,
+            rb,
+            lerp_color(rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.16), hw),
             rgba(255, 255, 255, 0.04),
         );
 
         let num_str = format!("{:02}", pos + 1);
         d2d.draw_text(
             &num_str,
-            RectF::new(row.left + 10.0, row.top, row.left + 38.0, row.bottom),
+            RectF::new(row.left + 12.0, row.top, row.left + 40.0, row.bottom),
             FontKind::Mono,
             COLOR_FAINT,
             HAlign::Left,
         );
 
-        let btn_r = RectF::new(row.right - 114.0, row.top + 8.0, row.right - 10.0, row.bottom - 8.0);
-        let dur_r = RectF::new(btn_r.left - 58.0, row.top, btn_r.left - 8.0, row.bottom);
+        let btn_r = RectF::new(row.right - 116.0, row.top + 9.0, row.right - 10.0, row.bottom - 9.0);
+        let dur_r = RectF::new(btn_r.left - 58.0, row.top, btn_r.left - 10.0, row.bottom);
         let dur_s = if tr.duration_secs > 1.0 {
             metadata::format_time(tr.duration_secs)
         } else {
@@ -14492,20 +15442,20 @@ fn paint_online_import_panel(
         };
         d2d.draw_text(&dur_s, dur_r, FontKind::Mono, COLOR_MUTED, HAlign::Right);
 
-        let text_r = RectF::new(row.left + 42.0, row.top + 4.0, dur_r.left - 8.0, row.bottom - 4.0);
+        let text_r = RectF::new(row.left + 44.0, row.top + 5.0, dur_r.left - 10.0, row.bottom - 5.0);
         if let Some(ref err) = tr.error {
             d2d.draw_text(
                 &tr.full_title,
-                RectF::new(text_r.left, text_r.top, text_r.right, text_r.top + 20.0),
+                RectF::new(text_r.left, text_r.top, text_r.right, text_r.top + 21.0),
                 FontKind::Regular,
                 COLOR_TEXT,
                 HAlign::Left,
             );
             d2d.draw_text(
                 err,
-                RectF::new(text_r.left, text_r.top + 20.0, text_r.right, text_r.bottom),
+                RectF::new(text_r.left, text_r.top + 21.0, text_r.right, text_r.bottom),
                 FontKind::Small,
-                rgba(255, 140, 140, 0.9),
+                rgba(255, 145, 145, 0.92),
                 HAlign::Left,
             );
         } else {
@@ -14522,7 +15472,7 @@ fn paint_online_import_panel(
                 } else {
                     "Скачать"
                 };
-                d2d.draw_button(btn_r, 7.0, hb, ButtonStyle::SoftActive, lbl, FontKind::Badge);
+                d2d.draw_button(btn_r, 8.0, hb, ButtonStyle::SoftActive, lbl, FontKind::Badge);
                 if !ui.import_downloading {
                     if let Some(clip_b) = btn_r.intersect(body_r) {
                         ui.hit_zones.push((id_base + 1, clip_b, HitAction::ImportDownloadOne(tr.idx)));
@@ -14533,14 +15483,24 @@ fn paint_online_import_panel(
                 d2d.draw_text(if is_en { "Saving…" } else { "Качаю…" }, btn_r, FontKind::Badge, COLOR_TEXT, HAlign::Center);
             }
             online::ImportItemStatus::Done => {
-                d2d.draw_text(if is_en { "✓ Downloaded" } else { "✓ Скачано" }, btn_r, FontKind::Badge, rgba(160, 235, 185, 0.95), HAlign::Center);
+                d2d.draw_text(if is_en { "✓ Saved" } else { "✓ Скачано" }, btn_r, FontKind::Badge, rgba(160, 238, 192, 0.95), HAlign::Center);
             }
             online::ImportItemStatus::AlreadyExists => {
-                d2d.draw_text(if is_en { "✓ On PC" } else { "✓ Уже на ПК" }, btn_r, FontKind::Badge, rgba(160, 220, 180, 0.75), HAlign::Center);
+                d2d.draw_text(if is_en { "✓ On PC" } else { "✓ На ПК" }, btn_r, FontKind::Badge, rgba(160, 224, 184, 0.78), HAlign::Center);
             }
         }
     }
     d2d.pop_clip();
+
+    if ui.import_max_scroll > 1.0 {
+        let track_h = body_r.height();
+        let content_h = track_h + ui.import_max_scroll;
+        let thumb_h = ((track_h / content_h) * track_h).clamp(28.0, track_h);
+        let frac = (ui.import_scroll / ui.import_max_scroll).clamp(0.0, 1.0);
+        let thumb_y = body_r.top + frac * (track_h - thumb_h);
+        let sb_r = RectF::new(body_r.right - 5.0, thumb_y, body_r.right - 1.0, thumb_y + thumb_h);
+        d2d.fill_round_rect(sb_r, 2.0, rgba(255, 255, 255, 0.22));
+    }
 }
 
 unsafe fn apply_text_edit_keydown(

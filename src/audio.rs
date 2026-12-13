@@ -1,6 +1,6 @@
 use std::fs::{self, File};
-use std::io::BufReader;
-use std::path::PathBuf;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -374,6 +374,54 @@ fn finish_waveform(waveform: &Arc<Mutex<WaveformData>>, wf_gen: u64) {
     }
 }
 
+/// Открывает декодер rodio с автоматическим обходом пустого 10-байтного ID3v2-заголовка
+/// (такие отдаёт Deezer CDN — symphonia падает на них с "out of bounds").
+fn open_audio_decoder(path: &Path) -> Result<Decoder<BufReader<File>>, String> {
+    let mut file = File::open(path).map_err(|e| format!("{e}"))?;
+    let mut hdr = [0u8; 10];
+    let n = file.read(&mut hdr).unwrap_or(0);
+    let empty_id3 = n == 10
+        && &hdr[0..3] == b"ID3"
+        && ((hdr[6] & 0x7F) == 0)
+        && ((hdr[7] & 0x7F) == 0)
+        && ((hdr[8] & 0x7F) == 0)
+        && ((hdr[9] & 0x7F) == 0);
+    let start_off = if empty_id3 { 10u64 } else { 0u64 };
+    file.seek(SeekFrom::Start(start_off))
+        .map_err(|e| format!("{e}"))?;
+
+    match Decoder::new(BufReader::new(file)) {
+        Ok(dec) => Ok(dec),
+        Err(first_err) => {
+            // Запасной проход: если файл начинается с битого ID3, ищем первый MPEG-фрейм sync
+            if n >= 3 && &hdr[0..3] == b"ID3" {
+                if let Ok(mut f2) = File::open(path) {
+                    let mut probe = vec![0u8; 65536];
+                    if let Ok(pn) = f2.read(&mut probe) {
+                        let slice = &probe[..pn];
+                        for i in 10..slice.len().saturating_sub(3) {
+                            if slice[i] == 0xFF
+                                && (slice[i + 1] & 0xE0) == 0xE0
+                                && (slice[i + 1] & 0x06) != 0x00
+                                && (slice[i + 2] & 0xF0) != 0xF0
+                                && (slice[i + 2] & 0x0C) != 0x0C
+                            {
+                                if f2.seek(SeekFrom::Start(i as u64)).is_ok() {
+                                    if let Ok(dec) = Decoder::new(BufReader::new(f2)) {
+                                        return Ok(dec);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(format!("{first_err}"))
+        }
+    }
+}
+
 fn spawn_waveform_fallback(
     path: PathBuf,
     waveform: Arc<Mutex<WaveformData>>,
@@ -383,11 +431,7 @@ fn spawn_waveform_fallback(
     let _ = thread::Builder::new()
         .name("derzan-wf".into())
         .spawn(move || {
-            let Ok(file) = File::open(&path) else {
-                finish_waveform(&waveform, wf_gen);
-                return;
-            };
-            let Ok(dec) = Decoder::new(BufReader::new(file)) else {
+            let Ok(dec) = open_audio_decoder(&path) else {
                 finish_waveform(&waveform, wf_gen);
                 return;
             };
@@ -448,11 +492,7 @@ fn spawn_pcm_decode(
     thread::Builder::new()
         .name("derzan-pcm-dec".into())
         .spawn(move || {
-            let open_res = File::open(&path)
-                .map(BufReader::new)
-                .map_err(|e| format!("{e}"))
-                .and_then(|r| Decoder::new(r).map_err(|e| format!("{e}")));
-            let dec = match open_res {
+            let dec = match open_audio_decoder(&path) {
                 Ok(d) => d,
                 Err(e) => {
                     let _ = init_tx.send(Err(e));
@@ -554,11 +594,12 @@ fn spawn_pcm_decode(
                 if !hit_cap
                     && total_decoded > 0
                     && shared.generation.load(Ordering::Relaxed) == wf_gen
-                    && shared.dur_ms.load(Ordering::Relaxed) == 0
                 {
                     let denom = (sr as u128) * (ch as u128);
                     let ms = ((total_decoded as u128) * 1000) / denom.max(1);
-                    shared.dur_ms.store(ms as u64, Ordering::Relaxed);
+                    if ms > 100 {
+                        shared.dur_ms.store(ms as u64, Ordering::Relaxed);
+                    }
                 }
                 if let Ok(mut wf) = waveform.lock() {
                     if wf.generation == wf_gen {
@@ -741,10 +782,7 @@ fn audio_thread(rx: mpsc::Receiver<AudioCmd>, shared: AudioShared) {
                         }
                     }
 
-                    match File::open(&path).map(BufReader::new).and_then(|r| {
-                        Decoder::new(r)
-                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                    }) {
+                    match open_audio_decoder(&path) {
                         Ok(dec) => {
                             let dur = dec
                                 .total_duration()
@@ -897,10 +935,7 @@ fn audio_thread(rx: mpsc::Receiver<AudioCmd>, shared: AudioShared) {
                         }
                     }
 
-                    match File::open(&path).map(BufReader::new).and_then(|r| {
-                        Decoder::new(r)
-                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                    }) {
+                    match open_audio_decoder(&path) {
                         Ok(dec) => {
                             let dur = dec
                                 .total_duration()
@@ -978,8 +1013,12 @@ fn audio_thread(rx: mpsc::Receiver<AudioCmd>, shared: AudioShared) {
                     if !secs.is_finite() {
                         continue;
                     }
-                    let max_dur_secs = (shared.dur_ms.load(Ordering::Relaxed) as f64 / 1000.0)
-                        .max(86_400.0);
+                    let raw_dur_secs = shared.dur_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+                    let max_dur_secs = if raw_dur_secs > 0.2 {
+                        raw_dur_secs
+                    } else {
+                        86_400.0
+                    };
                     let clamped = (secs as f64).clamp(0.0, max_dur_secs);
                     if let Some(pcm) = &active_pcm {
                         let ch = pcm.ch.max(1);

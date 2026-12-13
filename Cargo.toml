@@ -1,13 +1,13 @@
 [package]
 name = "derzan-sound-rs"
-version = "1.2.4"
+version = "1.2.5"
 edition = "2021"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["json"] }
-rodio = { version = "0.19", default-features = false, features = ["symphonia-mp3", "symphonia-vorbis", "symphonia-flac", "symphonia-wav"] }
+rodio = { version = "0.19", default-features = false, features = ["symphonia-mp3", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis", "symphonia-flac", "symphonia-wav"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [dependencies.windows]

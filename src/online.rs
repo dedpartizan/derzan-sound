@@ -39,20 +39,6 @@ impl OnlineSource {
         OnlineSource::SoundCloud,
     ];
 
-    pub fn title(self) -> &'static str {
-        match self {
-            OnlineSource::Mp3Catalog => {
-                if crate::ui::is_en_global() {
-                    "MP3 Catalog (Deezer)"
-                } else {
-                    "MP3-Каталог (Deezer)"
-                }
-            }
-            OnlineSource::YouTube => "YouTube",
-            OnlineSource::SoundCloud => "SoundCloud",
-        }
-    }
-
     pub fn short_tag(self) -> &'static str {
         match self {
             OnlineSource::Mp3Catalog => "MP3",
@@ -65,6 +51,9 @@ impl OnlineSource {
 #[derive(Clone)]
 pub struct OnlineTrack {
     pub uid: String,
+    pub source: OnlineSource,
+    pub title: String,
+    pub artist: String,
     pub full_title: String,
     pub duration_secs: f32,
     pub cover_url: String,
@@ -566,8 +555,11 @@ fn is_safe_ytdlp_target(target: &str) -> bool {
     }
     t.starts_with("ytsearch1:")
         || t.starts_with("scsearch1:")
+        || t.starts_with("scsearch3:")
         || t.starts_with("ytsearch6:")
         || t.starts_with("scsearch6:")
+        || t.starts_with("ytsearch8:")
+        || t.starts_with("scsearch8:")
 }
 
 fn normalize_ytdlp_entry_url(raw: &str, platform_is_yt: bool) -> String {
@@ -939,7 +931,7 @@ pub fn spawn_search_all(
 
 fn search_deezer(query: &str) -> Result<Vec<OnlineTrack>, String> {
     let en = crate::ui::is_en_global();
-    let url = format!("https://api.deezer.com/search?q={}&limit=6", urlencode(query));
+    let url = format!("https://api.deezer.com/search?q={}&limit=10", urlencode(query));
     let resp = ureq::get(&url)
         .timeout(Duration::from_secs(8))
         .call()
@@ -1002,6 +994,9 @@ fn search_deezer(query: &str) -> Result<Vec<OnlineTrack>, String> {
         let search_dl = build_fallback_search(&title, &artist, None);
         out.push(OnlineTrack {
             uid: format!("dz_{id}"),
+            source: OnlineSource::Mp3Catalog,
+            title,
+            artist,
             full_title,
             duration_secs: dur,
             cover_url,
@@ -1030,8 +1025,8 @@ fn search_yt_dlp(
         return Ok(Vec::new());
     }
     let prefix = match source {
-        OnlineSource::YouTube => format!("ytsearch6:{cleaned_q}"),
-        OnlineSource::SoundCloud => format!("scsearch6:{cleaned_q}"),
+        OnlineSource::YouTube => format!("ytsearch8:{cleaned_q}"),
+        OnlineSource::SoundCloud => format!("scsearch8:{cleaned_q}"),
         OnlineSource::Mp3Catalog => return Ok(Vec::new()),
     };
     let cancel_check = || latest_search_id.load(Ordering::Relaxed) != search_id;
@@ -1140,6 +1135,9 @@ fn search_yt_dlp(
         let full_title = compose_full_title(&title, &artist);
         out.push(OnlineTrack {
             uid: format!("{}_{}", source.short_tag(), uid_part),
+            source,
+            title,
+            artist,
             full_title,
             duration_secs: dur,
             cover_url,
@@ -1201,6 +1199,312 @@ pub fn spawn_prepare_preview(
     });
 }
 
+fn strip_broken_empty_id3v2(bytes: &[u8]) -> &[u8] {
+    if bytes.len() >= 14 && &bytes[0..3] == b"ID3" {
+        let size = (((bytes[6] & 0x7F) as usize) << 21)
+            | (((bytes[7] & 0x7F) as usize) << 14)
+            | (((bytes[8] & 0x7F) as usize) << 7)
+            | ((bytes[9] & 0x7F) as usize);
+        if size == 0 {
+            return &bytes[10..];
+        }
+    }
+    bytes
+}
+
+fn repair_cached_preview_if_needed(path: &Path) {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return;
+    };
+    let mut hdr = [0u8; 10];
+    if f.read_exact(&mut hdr).is_err() {
+        return;
+    }
+    if &hdr[0..3] != b"ID3" {
+        return;
+    }
+    let size = (((hdr[6] & 0x7F) as usize) << 21)
+        | (((hdr[7] & 0x7F) as usize) << 14)
+        | (((hdr[8] & 0x7F) as usize) << 7)
+        | ((hdr[9] & 0x7F) as usize);
+    if size != 0 {
+        return;
+    }
+    drop(f);
+    if let Ok(all) = std::fs::read(path) {
+        let fixed = strip_broken_empty_id3v2(&all);
+        if fixed.len() < all.len() && (fixed.len() as u64) > MIN_VALID_AUDIO_BYTES {
+            let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_extension(format!("fix{nonce}.tmp"));
+            if std::fs::write(&tmp, fixed).is_ok() {
+                if atomic_move_audio(&tmp, path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+}
+
+fn clean_catalog_preview_query(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for tag in [
+        "(Official Video)",
+        "(Official Music Video)",
+        "(Official Lyric Video)",
+        "(Official Audio)",
+        "(Lyric Video)",
+        "(Audio)",
+        "(Music Video)",
+        "[Official Video]",
+        "[Official Audio]",
+        "[Official Music Video]",
+        "[Lyric Video]",
+        "(HD)",
+        "(HQ)",
+        "(4K)",
+    ] {
+        let low_s = s.to_ascii_lowercase();
+        let low_t = tag.to_ascii_lowercase();
+        if let Some(pos) = low_s.find(&low_t) {
+            s.replace_range(pos..pos + tag.len(), " ");
+        }
+    }
+    clean_search_query_part(&s)
+}
+
+fn is_remix_or_variant_title(title: &str) -> bool {
+    let low = title.to_ascii_lowercase();
+    [
+        "slowed",
+        "reverb",
+        "remix",
+        "nightcore",
+        "mashup",
+        "sped up",
+        "speed up",
+        "bass boost",
+        "cover",
+        "karaoke",
+        "instrumental",
+        "type beat",
+        "bootleg",
+        "8d audio",
+        "live at",
+        "(live)",
+        "[live]",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn fetch_direct_preview_to_file(
+    p_url: &str,
+    dir: &Path,
+    safe: &str,
+    ext: &str,
+) -> Option<PathBuf> {
+    if !(p_url.starts_with("https://") || p_url.starts_with("http://")) {
+        return None;
+    }
+    let resp = ureq::get(p_url)
+        .timeout(Duration::from_secs(10))
+        .call()
+        .ok()?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let slice = if ext == "mp3" {
+        strip_broken_empty_id3v2(&bytes)
+    } else {
+        bytes.as_slice()
+    };
+    if (slice.len() as u64) <= MIN_VALID_AUDIO_BYTES {
+        return None;
+    }
+    let dst = dir.join(format!("{safe}.{ext}"));
+    let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_file = dir.join(format!(".{safe}.{nonce}.tmp"));
+    if std::fs::write(&tmp_file, slice).is_ok() {
+        if let Ok(final_p) = atomic_move_audio(&tmp_file, &dst) {
+            return Some(final_p);
+        }
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+    None
+}
+
+fn catalog_match_acceptable(query: &str, cand_title: &str, cand_artist: &str) -> bool {
+    let q_low = query.to_ascii_lowercase();
+    let cand_low = format!("{cand_artist} {cand_title}").to_ascii_lowercase();
+    let q_words: Vec<&str> = q_low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .collect();
+    if q_words.is_empty() {
+        return true;
+    }
+    let matched = q_words.iter().filter(|w| cand_low.contains(**w)).count();
+    let needed = if q_words.len() >= 3 { 2 } else { 1 };
+    matched >= needed
+}
+
+fn fetch_catalog_preview_to_file(query: &str, dir: &Path, safe: &str) -> Option<PathBuf> {
+    let q = clean_catalog_preview_query(query);
+    if q.is_empty() {
+        return None;
+    }
+    // 1) Deezer public search -> мгновенное 30-сек MP3 превью
+    let dz_url = format!("https://api.deezer.com/search?q={}&limit=3", urlencode(&q));
+    if let Ok(resp) = ureq::get(&dz_url).timeout(Duration::from_secs(7)).call() {
+        if let Ok(val) = read_http_json_capped(resp, MAX_JSON_BYTES) {
+            if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+                for item in arr {
+                    let t = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    let a = item
+                        .get("artist")
+                        .and_then(|x| x.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !catalog_match_acceptable(&q, t, a) {
+                        continue;
+                    }
+                    if let Some(p_url) = item.get("preview").and_then(|v| v.as_str()) {
+                        if let Some(p) = fetch_direct_preview_to_file(p_url, dir, safe, "mp3") {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2) iTunes Search API -> мгновенное 30-сек M4A/AAC превью
+    let it_url = format!(
+        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=3",
+        urlencode(&q)
+    );
+    if let Ok(resp) = ureq::get(&it_url).timeout(Duration::from_secs(7)).call() {
+        if let Ok(val) = read_http_json_capped(resp, MAX_JSON_BYTES) {
+            if let Some(arr) = val.get("results").and_then(|d| d.as_array()) {
+                for item in arr {
+                    let t = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("");
+                    let a = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
+                    if !catalog_match_acceptable(&q, t, a) {
+                        continue;
+                    }
+                    if let Some(p_url) = item.get("previewUrl").and_then(|v| v.as_str()) {
+                        if let Some(p) = fetch_direct_preview_to_file(p_url, dir, safe, "m4a") {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_ytdlp_preview_clip(
+    target: &str,
+    mp3_path: &Path,
+    timeout_secs: u64,
+    allow_full_fallback: bool,
+    cancel_check: &dyn Fn() -> bool,
+    hwnd_raw: usize,
+) -> Result<PathBuf, String> {
+    let en = crate::ui::is_en_global();
+    if !is_safe_ytdlp_target(target) {
+        return Err(if en {
+            "Invalid track URL for preview".to_string()
+        } else {
+            "Некорректная ссылка для превью".to_string()
+        });
+    }
+    let tmp_dir = TempDirGuard::create("prev")?;
+    let tpl = tmp_dir.path().join("preview.%(ext)s");
+    let tpl_str = tpl.to_string_lossy().into_owned();
+
+    let output = run_ytdlp_with_timeout(
+        &[
+            "-x",
+            "--audio-format",
+            "mp3",
+            "--audio-quality",
+            "5",
+            "--no-playlist",
+            "--no-warnings",
+            "--match-filter",
+            "!is_live",
+            "--max-filesize",
+            "25M",
+            "--download-sections",
+            "*0:00-0:35",
+            "-o",
+            &tpl_str,
+            "--",
+            target,
+        ],
+        Duration::from_secs(timeout_secs),
+        None,
+        Some(cancel_check),
+        hwnd_raw,
+    )
+    .map_err(|e| e.into_string())?;
+
+    let produced = tmp_dir.path().join("preview.mp3");
+    if output.success && is_valid_audio_file(&produced) {
+        return atomic_move_audio(&produced, mp3_path);
+    }
+
+    if allow_full_fallback && !cancel_check() && !is_valid_audio_file(&produced) {
+        let output2 = run_ytdlp_with_timeout(
+            &[
+                "-x",
+                "--audio-format",
+                "mp3",
+                "--audio-quality",
+                "5",
+                "--no-playlist",
+                "--no-warnings",
+                "--match-filter",
+                "!is_live",
+                "--max-filesize",
+                "25M",
+                "-o",
+                &tpl_str,
+                "--",
+                target,
+            ],
+            Duration::from_secs(timeout_secs + 10),
+            None,
+            Some(cancel_check),
+            hwnd_raw,
+        )
+        .map_err(|e| e.into_string())?;
+        if output2.success && is_valid_audio_file(&produced) {
+            return atomic_move_audio(&produced, mp3_path);
+        }
+        return Err(extract_ytdlp_error(
+            &output2.stderr,
+            if en {
+                "Failed to prepare preview"
+            } else {
+                "Не удалось подготовить превью"
+            },
+        ));
+    }
+
+    Err(extract_ytdlp_error(
+        &output.stderr,
+        if en {
+            "Failed to prepare preview"
+        } else {
+            "Не удалось подготовить превью"
+        },
+    ))
+}
+
 fn prepare_preview_sync(
     track: &OnlineTrack,
     req_id: u64,
@@ -1221,127 +1525,84 @@ fn prepare_preview_sync(
     let safe = sanitize_filename_for_dir(&track.uid, &dir);
     let mp3_path = dir.join(format!("{safe}.mp3"));
     if is_valid_audio_file(&mp3_path) {
-        return Ok(mp3_path);
-    }
-
-    // 1) Пробуем прямой Deezer preview URL; если токен протух (403) или файл битый — падаем в yt-dlp fallback
-    if let Some(ref p_url) = track.preview_url {
-        if p_url.starts_with("https://") || p_url.starts_with("http://") {
-            if let Ok(resp) = ureq::get(p_url).timeout(Duration::from_secs(10)).call() {
-                let mut bytes = Vec::new();
-                if resp
-                    .into_reader()
-                    .take(8 * 1024 * 1024)
-                    .read_to_end(&mut bytes)
-                    .is_ok()
-                    && (bytes.len() as u64) > MIN_VALID_AUDIO_BYTES
-                {
-                    let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
-                    let tmp_file = dir.join(format!(".{safe}.{nonce}.tmp"));
-                    if std::fs::write(&tmp_file, &bytes).is_ok() {
-                        if let Ok(final_p) = atomic_move_audio(&tmp_file, &mp3_path) {
-                            return Ok(final_p);
-                        }
-                        let _ = std::fs::remove_file(&tmp_file);
-                    }
-                }
-            }
+        repair_cached_preview_if_needed(&mp3_path);
+        if is_valid_audio_file(&mp3_path) {
+            return Ok(mp3_path);
         }
     }
-
-    if !is_safe_ytdlp_target(&track.page_url) {
-        return Err(if en {
-            "Invalid track URL for preview".to_string()
-        } else {
-            "Некорректная ссылка для превью".to_string()
-        });
+    let m4a_path = dir.join(format!("{safe}.m4a"));
+    if is_valid_audio_file(&m4a_path) {
+        return Ok(m4a_path);
     }
 
-    let tmp_dir = TempDirGuard::create("prev")?;
-    let tpl = tmp_dir.path().join("preview.%(ext)s");
-    let tpl_str = tpl.to_string_lossy().into_owned();
     let cancel_check = || latest_req_id.load(Ordering::Relaxed) != req_id;
 
-    // Скачиваем только первые 35 сек (без live-стримов и гигантских файлов)
-    let output = run_ytdlp_with_timeout(
-        &[
-            "-x",
-            "--audio-format",
-            "mp3",
-            "--audio-quality",
-            "5",
-            "--no-playlist",
-            "--no-warnings",
-            "--match-filter",
-            "!is_live",
-            "--max-filesize",
-            "25M",
-            "--download-sections",
-            "*0:00-0:35",
-            "-o",
-            &tpl_str,
-            "--",
-            &track.page_url,
-        ],
-        Duration::from_secs(40),
-        None,
-        Some(&cancel_check),
-        hwnd_raw,
-    )
-    .map_err(|e| e.into_string())?;
-
-    let produced = tmp_dir.path().join("preview.mp3");
-    if output.success && is_valid_audio_file(&produced) {
-        return atomic_move_audio(&produced, &mp3_path);
-    }
-
-    // Если --download-sections не сработал для конкретного хостинга, пробуем короткий fallback без секций, но с --max-filesize
-    if !cancel_check() && !is_valid_audio_file(&produced) {
-        let output2 = run_ytdlp_with_timeout(
-            &[
-                "-x",
-                "--audio-format",
-                "mp3",
-                "--audio-quality",
-                "5",
-                "--no-playlist",
-                "--no-warnings",
-                "--match-filter",
-                "!is_live",
-                "--max-filesize",
-                "25M",
-                "-o",
-                &tpl_str,
-                "--",
-                &track.page_url,
-            ],
-            Duration::from_secs(45),
-            None,
-            Some(&cancel_check),
-            hwnd_raw,
-        )
-        .map_err(|e| e.into_string())?;
-        if output2.success && is_valid_audio_file(&produced) {
-            return atomic_move_audio(&produced, &mp3_path);
+    // 1) Прямой Deezer preview URL (мгновенно, вырезаем пустой ID3v2 заголовок для symphonia)
+    if let Some(ref p_url) = track.preview_url {
+        if let Some(p) = fetch_direct_preview_to_file(p_url, &dir, &safe, "mp3") {
+            return Ok(p);
         }
-        return Err(extract_ytdlp_error(
-            &output2.stderr,
-            if en {
-                "Failed to prepare preview"
-            } else {
-                "Не удалось подготовить превью"
-            },
-        ));
     }
 
-    Err(extract_ytdlp_error(
-        &output.stderr,
-        if en {
-            "Failed to prepare preview"
-        } else {
-            "Не удалось подготовить превью"
-        },
-    ))
+    if cancel_check() {
+        return Err(if en { "Cancelled".to_string() } else { "Отменено".to_string() });
+    }
+
+    // 2) Для MP3-Каталога если токен превью протух — пробуем свежий поиск превью в каталоге (Deezer/iTunes)
+    if track.source == OnlineSource::Mp3Catalog {
+        if let Some(p) = fetch_catalog_preview_to_file(&track.full_title, &dir, &safe) {
+            return Ok(p);
+        }
+    }
+
+    // 3) Для обычных YouTube-треков (не ремиксов/slowed) сначала мгновенно пробуем точное совпадение
+    //    в каталоге Deezer/iTunes (~0.3с), чтобы превью играло сразу без ожидания yt-dlp и капчи YouTube.
+    let is_yt = track.source == OnlineSource::YouTube
+        || track.page_url.contains("youtube.com")
+        || track.page_url.contains("youtu.be")
+        || track.page_url.starts_with("ytsearch");
+    let is_variant = is_remix_or_variant_title(&track.full_title);
+    if is_yt && !is_variant {
+        if let Some(p) = fetch_catalog_preview_to_file(&track.full_title, &dir, &safe) {
+            return Ok(p);
+        }
+        if cancel_check() {
+            return Err(if en { "Cancelled".to_string() } else { "Отменено".to_string() });
+        }
+    }
+
+    // 4) Основной путь через yt-dlp (для SoundCloud, ремиксов или если в каталоге нет точного матча)
+    let primary_res = run_ytdlp_preview_clip(
+        &track.page_url,
+        &mp3_path,
+        if is_yt { 18 } else { 35 },
+        !is_yt,
+        &cancel_check,
+        hwnd_raw,
+    );
+    if primary_res.is_ok() || cancel_check() {
+        return primary_res;
+    }
+
+    // 5) Запасной fallback через SoundCloud для YouTube/каталога
+    let cleaned = clean_catalog_preview_query(&track.full_title);
+    if !cleaned.is_empty() && track.source != OnlineSource::SoundCloud {
+        let sc_target = format!("scsearch1:{cleaned}");
+        if let Ok(p) =
+            run_ytdlp_preview_clip(&sc_target, &mp3_path, 30, true, &cancel_check, hwnd_raw)
+        {
+            return Ok(p);
+        }
+    }
+
+    // Последний шанс для ремиксов/SoundCloud — каталог Deezer/iTunes
+    if !cancel_check() && (!is_yt || is_variant) {
+        if let Some(p) = fetch_catalog_preview_to_file(&track.full_title, &dir, &safe) {
+            return Ok(p);
+        }
+    }
+
+    primary_res
 }
 
 pub fn spawn_download_track(
@@ -1440,13 +1701,71 @@ fn download_with_ytdlp_target(
     }
 }
 
+fn find_best_soundcloud_full_url(query: &str, hwnd_raw: usize) -> Option<String> {
+    let cleaned = clean_catalog_preview_query(query);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let target = format!("scsearch6:{cleaned}");
+    let out = run_ytdlp_with_timeout(
+        &["--dump-json", "--flat-playlist", "--no-warnings", "--", &target],
+        Duration::from_secs(18),
+        None,
+        None,
+        hwnd_raw,
+    )
+    .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut best_full: Option<String> = None;
+    let mut first_any: Option<String> = None;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        let dur = v.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0);
+        let raw_url = v
+            .get("webpage_url")
+            .or_else(|| v.get("url"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let url = normalize_ytdlp_entry_url(raw_url, false);
+        if url.is_empty() {
+            continue;
+        }
+        if first_any.is_none() {
+            first_any = Some(url.clone());
+        }
+        if dur > 45.0 {
+            best_full = Some(url);
+            break;
+        }
+    }
+    best_full.or(first_any)
+}
+
 fn download_track_sync(
     track: &OnlineTrack,
     library_dir: &Path,
     hwnd_raw: usize,
 ) -> Result<PathBuf, String> {
-    download_with_ytdlp_target(&track.page_url, &track.full_title, library_dir, None, hwnd_raw)
-        .map_err(|e| e.into_string())
+    let primary =
+        download_with_ytdlp_target(&track.page_url, &track.full_title, library_dir, None, hwnd_raw);
+    if primary.is_ok() {
+        return primary.map_err(|e| e.into_string());
+    }
+    let is_yt = track.page_url.starts_with("ytsearch")
+        || track.page_url.contains("youtube.com")
+        || track.page_url.contains("youtu.be");
+    if is_yt {
+        if let Some(sc_url) = find_best_soundcloud_full_url(&track.full_title, hwnd_raw) {
+            if let Ok(path) =
+                download_with_ytdlp_target(&sc_url, &track.full_title, library_dir, None, hwnd_raw)
+            {
+                return Ok(path);
+            }
+        }
+    }
+    primary.map_err(|e| e.into_string())
 }
 
 fn parse_spotify_kind_id(url: &str) -> Option<(&'static str, String)> {
@@ -2818,7 +3137,18 @@ fn download_import_track_sync(
             "Нет поискового запроса для трека".to_string()
         }));
     }
-    download_with_ytdlp_target(&track.fallback_search, &stem, library_dir, Some(cancel), hwnd_raw)
+    let res = download_with_ytdlp_target(&track.fallback_search, &stem, library_dir, Some(cancel), hwnd_raw);
+    if res.is_ok() || matches!(res, Err(YtdlpRunError::Cancelled) | Err(YtdlpRunError::NotFound(_))) {
+        return res;
+    }
+    if track.fallback_search.starts_with("ytsearch") {
+        if let Some(sc_url) = find_best_soundcloud_full_url(&track.full_title, hwnd_raw) {
+            if let Ok(path) = download_with_ytdlp_target(&sc_url, &stem, library_dir, Some(cancel), hwnd_raw) {
+                return Ok(path);
+            }
+        }
+    }
+    res
 }
 
 pub fn spawn_import_download(
@@ -2977,6 +3307,21 @@ mod tests {
         assert_eq!(
             decode_html_entities("Rock &amp; Roll &#x27;99 &quot;Live&quot;"),
             "Rock & Roll '99 \"Live\""
+        );
+    }
+
+    #[test]
+    fn strips_empty_deezer_id3v2_header() {
+        let mut data = vec![b'I', b'D', b'3', 4, 0, 0, 0, 0, 0, 0, 0xFF, 0xFB, 0x92, 0x44];
+        assert_eq!(strip_broken_empty_id3v2(&data), &[0xFF, 0xFB, 0x92, 0x44]);
+        // Non-empty ID3v2 header must remain untouched
+        data[9] = 16;
+        assert_eq!(strip_broken_empty_id3v2(&data).len(), data.len());
+        assert!(is_remix_or_variant_title("Pixies - Where Is My Mind (Slowed + Reverb)"));
+        assert!(!is_remix_or_variant_title("Pixies - Where Is My Mind? (Official Lyric Video)"));
+        assert_eq!(
+            clean_catalog_preview_query("Pixies - Where Is My Mind? (Official Lyric Video)"),
+            "Pixies - Where Is My Mind?"
         );
     }
 }
