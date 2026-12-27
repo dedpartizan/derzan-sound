@@ -35,7 +35,7 @@ No Electron, no WebView2, no Chromium bloat — just a **~3.8 MB single `.exe`**
 - **Synced Lyrics & Built-in Lyrics Studio**  
   - Automatic multi-source online lyrics search
   - Built-in `.lrc` timeline editor with waveform scrubbing, loop segment, ripple/single-line shift, and snap-to-playhead
-  - Optional **Whisper AI** auto-sync for untimed tracks
+  - Built-in **Telegram TinyASR** (~32 MB INT4, 75 languages) + pure-Rust **Stereo Vocal & Bass Isolation DSP** — transcribes & syncs songs in **5–8 seconds** even on low-end CPUs with **no FFmpeg required** (optional legacy Whisper mode also available)
 - **Online Search & Playlist Import**  
   Search tracks online and import playlists, albums, or tracks by link from **Apple Music**, **Spotify**, **YouTube Music** / **YouTube**, **Deezer**, **Tidal**, **Bandcamp**, **Amazon Music**, **SoundCloud**, and **Yandex Music**.
 - **Flow Smart Playback & Custom Groups**  
@@ -52,7 +52,7 @@ No Electron, no WebView2, no Chromium bloat — just a **~3.8 MB single `.exe`**
 ## Download
 
 1. Grab the latest portable executable from [**Releases**](https://github.com/dedpartizan/derzan-sound/releases/latest):  
-   `Derzan-Sound-v1.2.5-win64.exe`
+   `Derzan-Sound-v1.3.0-win64.exe`
 2. Run it anywhere — no installer or runtime dependencies required (Windows 10 / 11 x64).
 3. On first launch, choose **EN** or **RU** and select your local music folder (MP3, FLAC, OGG/Vorbis, WAV supported).
 
@@ -88,16 +88,17 @@ The compiled binary will be at `target/release/derzan-sound-rs.exe`.
 - **~3.8 МБ** один портативный `.exe` файл и **~3.5 МБ ОЗУ** при работе
 - **Плавающая пилюля** (горизонтальная, вертикальная и компактная точка) с живыми субтитрами и настройкой прозрачности
 - **24-полосный эквалайзер**, реагирующий на басы: Монохром, Авто-цвет, **Под обложку** и ручная **Кисточка**
-- **Субтитры и встроенная Студия тайминга (`.lrc`)** + автосинхронизация через Whisper и поиск текстов в сети
+- **Субтитры и встроенная Студия тайминга (`.lrc`)** + сверхлёгкое ИИ-распознавание на базе **Telegram TinyASR** (~32 МБ, 75 языков, 5–8 сек на слабом CPU, встроенный DSP-фильтр вокала/басов, без FFmpeg) и поиск текстов в сети
 - **Импорт и поиск треков/плейлистов** по ссылкам из **Apple Music (iPhone)**, **Spotify**, **YouTube Music / YouTube**, **Deezer**, **Tidal**, **Bandcamp**, **Amazon Music**, **SoundCloud** и **Яндекс Музыки**, умный режим **Поток** и группы
 - **Встроенное автообновление в 1 клик** прямо из настроек (без переустановки — все треки, группы, настройки и `.lrc` субтитры остаются на месте)
 - **Встроенная кнопка «Обратная связь»** в настройках: можно описать баг/идею и прикрепить до 4 фото (скриншотов)
 - **Гибкая кастомизация**: свой фон (цвет или фото), размытие/затемнение/интенсивность, своё название и аватарка приложения, полный перевод **RU / EN**
 
-Скачать готовый `.exe`: [**Releases (v1.2.3)**](https://github.com/dedpartizan/derzan-sound/releases/latest)
+Скачать готовый `.exe`: [**Releases (v1.3.0)**](https://github.com/dedpartizan/derzan-sound/releases/latest)
 
 ---
 
 ## License
 
-[MIT](LICENSE) © 2026 [dedpartizan](https://github.com/dedpartizan)
+[MIT](LICENSE) © 2026 [dedpartizan](https://github.com/dedpartizan)  
+Bundled speech recognition library [`crates/tinyasr`](crates/tinyasr/LICENSE) (Telegram TinyASR by `dkaraush`) is licensed under **GPL-3.0-or-later**.

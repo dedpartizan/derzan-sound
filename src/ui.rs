@@ -743,6 +743,12 @@ pub(crate) struct AppState {
     pub eq_color_mode: EqColorMode,
     pub eq_bass_intensity: f32,
     pub eq_custom_colors: Vec<[u8; 3]>,
+    #[serde(default)]
+    pub asr_engine: sync::AsrEngine,
+    #[serde(default)]
+    pub vocal_filter: sync::VocalFilterMode,
+    #[serde(default)]
+    pub asr_fast_mode: bool,
 }
 
 fn default_dot_ring_color() -> [u8; 3] {
@@ -806,6 +812,9 @@ impl Default for AppState {
             eq_color_mode: EqColorMode::Monochrome,
             eq_bass_intensity: 0.80,
             eq_custom_colors: default_eq_custom_colors(),
+            asr_engine: sync::AsrEngine::TinyAsr,
+            vocal_filter: sync::VocalFilterMode::Auto,
+            asr_fast_mode: false,
         }
     }
 }
@@ -1056,6 +1065,9 @@ pub(crate) enum HitAction {
     FeedbackModalNoop,
     CheckForUpdates,
     InstallUpdate,
+    SetAsrEngine(sync::AsrEngine),
+    SetVocalFilter(sync::VocalFilterMode),
+    SetAsrFastMode(bool),
 }
 
 enum FeedbackThumb {
@@ -2392,6 +2404,11 @@ impl UiState {
             idx,
             t.path,
             self.lyrics_data.clone(),
+            sync::SyncConfig {
+                engine: self.state.asr_engine,
+                vocal_filter: self.state.vocal_filter,
+                fast_mode: self.state.asr_fast_mode,
+            },
             self.sync_tx.clone(),
             self.hwnd as usize,
             WM_APP_SYNC,
@@ -7620,6 +7637,18 @@ unsafe extern "system" fn window_proc(
                         }
                         save_state(&ui.state);
                     }
+                    HitAction::SetAsrEngine(eng) => {
+                        ui.state.asr_engine = eng;
+                        save_state(&ui.state);
+                    }
+                    HitAction::SetVocalFilter(vf) => {
+                        ui.state.vocal_filter = vf;
+                        save_state(&ui.state);
+                    }
+                    HitAction::SetAsrFastMode(fast) => {
+                        ui.state.asr_fast_mode = fast;
+                        save_state(&ui.state);
+                    }
                     HitAction::ReplayOnboarding => {
                         ui.onboarding.open = true;
                         ui.onboarding.step = 0;
@@ -12051,7 +12080,7 @@ fn paint_settings_panel(
     let content_h = match ui.settings_room {
         SettingsRoom::Pill => rooms_h + gap + 612.0 + gap + 496.0,
         SettingsRoom::Dot => rooms_h + gap + 546.0 + gap + 496.0,
-        SettingsRoom::Playback => rooms_h + gap + 162.0 + gap + 148.0 + gap + 106.0 + gap + 104.0 + gap + 122.0,
+        SettingsRoom::Playback => rooms_h + gap + 162.0 + gap + 148.0 + gap + 184.0 + gap + 106.0 + gap + 104.0 + gap + 122.0,
         SettingsRoom::Customization => rooms_h + gap + 330.0 + gap + 286.0 + gap + 174.0 + gap + eq_card_h,
     };
 
@@ -12928,8 +12957,171 @@ fn paint_settings_panel(
                 }
             }
 
+            // Карточка 2.5: ИИ-распознавание текста (Telegram TinyASR + изоляция вокала)
+            let casr_top = cs.bottom + gap;
+            let casr = RectF::new(list_r.left + slide_x, casr_top, list_r.right + slide_x, casr_top + 184.0);
+            let (ct, cb) = ui.tint_card_grad(rgba(24, 24, 30, 0.96 * room_alpha), rgba(14, 14, 18, 0.96 * room_alpha));
+            d2d.draw_card(
+                casr,
+                14.0,
+                ct,
+                cb,
+                rgba(255, 255, 255, 0.12 * room_alpha),
+                with_alpha_helper(COLOR_HIGHLIGHT, room_alpha),
+            );
+            d2d.draw_text(
+                if is_en { "AI Lyrics Recognition" } else { "ИИ-распознавание текста песен" },
+                RectF::new(casr.left + 16.0, casr.top + 11.0, casr.right - 220.0, casr.top + 37.0),
+                FontKind::Bold,
+                with_alpha_helper(COLOR_TEXT, room_alpha),
+                HAlign::Left,
+            );
+            d2d.draw_text(
+                if is_en { "32 MB • 5–8 sec on CPU" } else { "32 МБ • 5–8 сек на CPU" },
+                RectF::new(casr.right - 216.0, casr.top + 13.0, casr.right - 16.0, casr.top + 35.0),
+                FontKind::Small,
+                with_alpha_helper(COLOR_MUTED, 0.85 * room_alpha),
+                HAlign::Right,
+            );
+            d2d.draw_line((casr.left + 14.0, casr.top + 44.0), (casr.right - 14.0, casr.top + 44.0), rgba(255, 255, 255, 0.08 * room_alpha), 1.0);
+
+            // Строка 1: Модель (Telegram TinyASR vs Whisper Small)
+            let ar1_y = casr.top + 54.0;
+            d2d.draw_text(
+                if is_en { "AI Model" } else { "Модель ИИ" },
+                RectF::new(casr.left + 16.0, ar1_y, casr.left + 180.0, ar1_y + 28.0),
+                FontKind::SemiBold,
+                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
+                HAlign::Left,
+            );
+            let eng_w2 = 152.0;
+            let eng_w1 = 196.0;
+            let b_eng_w = RectF::new(casr.right - 16.0 - eng_w2, ar1_y, casr.right - 16.0, ar1_y + 28.0);
+            let b_eng_t = RectF::new(b_eng_w.left - 8.0 - eng_w1, ar1_y, b_eng_w.left - 8.0, ar1_y + 28.0);
+            let h_et = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8960, b_eng_t.contains(mx, my));
+            let h_ew = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8961, b_eng_w.contains(mx, my));
+            d2d.draw_button_alpha(
+                b_eng_t,
+                8.0,
+                h_et,
+                if ui.state.asr_engine == sync::AsrEngine::TinyAsr { ButtonStyle::Accent } else { ButtonStyle::Default },
+                if is_en { "Telegram TinyASR (32 MB)" } else { "Telegram TinyASR (32 МБ)" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            d2d.draw_button_alpha(
+                b_eng_w,
+                8.0,
+                h_ew,
+                if ui.state.asr_engine == sync::AsrEngine::Whisper { ButtonStyle::Accent } else { ButtonStyle::Default },
+                if is_en { "Whisper (190 MB)" } else { "Whisper (190 МБ)" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            if let Some(cb) = b_eng_t.intersect(list_r) {
+                ui.hit_zones.push((8960, cb, HitAction::SetAsrEngine(sync::AsrEngine::TinyAsr)));
+            }
+            if let Some(cb) = b_eng_w.intersect(list_r) {
+                ui.hit_zones.push((8961, cb, HitAction::SetAsrEngine(sync::AsrEngine::Whisper)));
+            }
+
+            // Строка 2: Очистка вокала от басов и бита
+            let ar2_y = casr.top + 94.0;
+            d2d.draw_text(
+                if is_en { "Vocal & bass filter" } else { "Отделение от басов" },
+                RectF::new(casr.left + 16.0, ar2_y, casr.left + 186.0, ar2_y + 28.0),
+                FontKind::SemiBold,
+                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
+                HAlign::Left,
+            );
+            let vf_w3 = 78.0;
+            let vf_w2 = 114.0;
+            let vf_w1 = 148.0;
+            let b_vf_off = RectF::new(casr.right - 16.0 - vf_w3, ar2_y, casr.right - 16.0, ar2_y + 28.0);
+            let b_vf_fast = RectF::new(b_vf_off.left - 6.0 - vf_w2, ar2_y, b_vf_off.left - 6.0, ar2_y + 28.0);
+            let b_vf_auto = RectF::new(b_vf_fast.left - 6.0 - vf_w1, ar2_y, b_vf_fast.left - 6.0, ar2_y + 28.0);
+            let h_va = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8962, b_vf_auto.contains(mx, my));
+            let h_vf = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8963, b_vf_fast.contains(mx, my));
+            let h_vo = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8964, b_vf_off.contains(mx, my));
+            d2d.draw_button_alpha(
+                b_vf_auto,
+                8.0,
+                h_va,
+                if ui.state.vocal_filter == sync::VocalFilterMode::Auto { ButtonStyle::Accent } else { ButtonStyle::Default },
+                if is_en { "Vocal + Bass Cut" } else { "Вокал + срез баса" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            d2d.draw_button_alpha(
+                b_vf_fast,
+                8.0,
+                h_vf,
+                if ui.state.vocal_filter == sync::VocalFilterMode::Fast { ButtonStyle::Accent } else { ButtonStyle::Default },
+                if is_en { "Fast Bass Cut" } else { "Быстрый бас" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            d2d.draw_button_alpha(
+                b_vf_off,
+                8.0,
+                h_vo,
+                if ui.state.vocal_filter == sync::VocalFilterMode::Off { ButtonStyle::Accent } else { ButtonStyle::Default },
+                if is_en { "Off" } else { "Выкл" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            if let Some(cb) = b_vf_auto.intersect(list_r) {
+                ui.hit_zones.push((8962, cb, HitAction::SetVocalFilter(sync::VocalFilterMode::Auto)));
+            }
+            if let Some(cb) = b_vf_fast.intersect(list_r) {
+                ui.hit_zones.push((8963, cb, HitAction::SetVocalFilter(sync::VocalFilterMode::Fast)));
+            }
+            if let Some(cb) = b_vf_off.intersect(list_r) {
+                ui.hit_zones.push((8964, cb, HitAction::SetVocalFilter(sync::VocalFilterMode::Off)));
+            }
+
+            // Строка 3: Нагрузка на ПК (Обычный vs Слабый ПК / Турбо)
+            let ar3_y = casr.top + 134.0;
+            d2d.draw_text(
+                if is_en { "Performance mode" } else { "Режим для слабых ПК" },
+                RectF::new(casr.left + 16.0, ar3_y, casr.left + 196.0, ar3_y + 28.0),
+                FontKind::SemiBold,
+                with_alpha_helper(COLOR_TEXT, 0.92 * room_alpha),
+                HAlign::Left,
+            );
+            let pm_w2 = 172.0;
+            let pm_w1 = 152.0;
+            let b_pm_fast = RectF::new(casr.right - 16.0 - pm_w2, ar3_y, casr.right - 16.0, ar3_y + 28.0);
+            let b_pm_bal = RectF::new(b_pm_fast.left - 8.0 - pm_w1, ar3_y, b_pm_fast.left - 8.0, ar3_y + 28.0);
+            let h_pb = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8965, b_pm_bal.contains(mx, my));
+            let h_pf = hover_weight_slots(&mut ui.hover_slots, ui.last_dt, 8966, b_pm_fast.contains(mx, my));
+            d2d.draw_button_alpha(
+                b_pm_bal,
+                8.0,
+                h_pb,
+                if !ui.state.asr_fast_mode { ButtonStyle::Accent } else { ButtonStyle::Default },
+                if is_en { "Balanced (Best)" } else { "Баланс (Точнее)" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            d2d.draw_button_alpha(
+                b_pm_fast,
+                8.0,
+                h_pf,
+                if ui.state.asr_fast_mode { ButtonStyle::Accent } else { ButtonStyle::Default },
+                if is_en { "Turbo / Low-End PC" } else { "Турбо / Слабый ПК" },
+                FontKind::Badge,
+                room_alpha,
+            );
+            if let Some(cb) = b_pm_bal.intersect(list_r) {
+                ui.hit_zones.push((8965, cb, HitAction::SetAsrFastMode(false)));
+            }
+            if let Some(cb) = b_pm_fast.intersect(list_r) {
+                ui.hit_zones.push((8966, cb, HitAction::SetAsrFastMode(true)));
+            }
+
             // Карточка 3: Язык интерфейса и экран приветствия
-            let cl_top = cs.bottom + gap;
+            let cl_top = casr.bottom + gap;
             let cl = RectF::new(list_r.left + slide_x, cl_top, list_r.right + slide_x, cl_top + 106.0);
             let (ct, cb) = ui.tint_card_grad(rgba(24, 24, 30, 0.96 * room_alpha), rgba(14, 14, 18, 0.96 * room_alpha));
             d2d.draw_card(

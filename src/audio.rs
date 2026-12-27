@@ -376,7 +376,7 @@ fn finish_waveform(waveform: &Arc<Mutex<WaveformData>>, wf_gen: u64) {
 
 /// Открывает декодер rodio с автоматическим обходом пустого 10-байтного ID3v2-заголовка
 /// (такие отдаёт Deezer CDN — symphonia падает на них с "out of bounds").
-fn open_audio_decoder(path: &Path) -> Result<Decoder<BufReader<File>>, String> {
+pub(crate) fn open_audio_decoder(path: &Path) -> Result<Decoder<BufReader<File>>, String> {
     let mut file = File::open(path).map_err(|e| format!("{e}"))?;
     let mut hdr = [0u8; 10];
     let n = file.read(&mut hdr).unwrap_or(0);

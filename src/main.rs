@@ -12,6 +12,7 @@ mod studio;
 mod sync;
 mod ui;
 mod updater;
+mod vocal_dsp;
 
 fn main() {
     ui::init_dpi();
